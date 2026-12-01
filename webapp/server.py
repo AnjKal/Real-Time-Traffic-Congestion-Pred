@@ -121,7 +121,13 @@ def create_app(model_service_url=None, graph=None, spots=None, journey_agent=Non
     interaction_services = interaction
     if interaction_services is None:
         try:
-            interaction_services = build_interaction_services()
+            # The interaction agent shares THIS process's journey agent and road graph, so an
+            # on-demand route tool plans on the same network the map uses and a confirmed
+            # "monitor this journey" registers into the one agent the runtime already drives.
+            interaction_services = build_interaction_services(
+                journey_agent=agent,
+                graph_provider=lambda: road_graph(),
+                spots_provider=lambda: spots_df())
         except Exception:                                         # noqa: BLE001 - never fatal
             LOG.exception("Could not build the interaction agent; its endpoints will report "
                           "unavailable and the rest of the app continues")

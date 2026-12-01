@@ -78,16 +78,23 @@ class InteractionServices:
     """
 
     def __init__(self, config: Optional[InteractionConfig] = None, agent=None, sources=None,
-                 memory=None, store=None, guard=None, runtime=None):
+                 memory=None, store=None, guard=None, runtime=None, journey_agent=None,
+                 graph_provider=None, spots_provider=None):
         self.config = config or InteractionConfig.from_env()
         self.memory = memory if memory is not None else ConversationMemory.from_config(self.config)
         self.store = store if store is not None else NotificationStore.from_config(self.config)
         self.guard = (guard if guard is not None
                       else SessionGuard(db_path=self.config.memory_db_path))
-        self.sources = sources if sources is not None else LiveDataSources.from_config(self.config)
+        # ``graph_provider``/``spots_provider`` let the on-demand route tools reuse the road graph
+        # and spots table the web app has already loaded instead of rebuilding them. ``journey_agent``
+        # is what confirmation-gated journey monitoring registers into; without it the monitoring
+        # tool reports unavailability and every other tool still works.
+        self.journey_agent = journey_agent
+        self.sources = sources if sources is not None else LiveDataSources.from_config(
+            self.config, graph_provider=graph_provider, spots_provider=spots_provider)
         self.agent = agent if agent is not None else InteractionAgent(
             config=self.config, memory=self.memory,
-            registry=build_default_registry(self.sources))
+            registry=build_default_registry(self.sources, journey_agent=journey_agent))
         self.runtime = runtime if runtime is not None else NotificationRuntime(
             self.sources, self.store, config=self.config)
         self._started = False
@@ -125,9 +132,16 @@ class InteractionServices:
         self._started = False
 
 
-def build_interaction_services(config: Optional[InteractionConfig] = None) -> InteractionServices:
-    """Build the container from configuration (or the environment when none is given)."""
-    return InteractionServices(config=config)
+def build_interaction_services(config: Optional[InteractionConfig] = None, journey_agent=None,
+                               graph_provider=None, spots_provider=None) -> InteractionServices:
+    """Build the container from configuration (or the environment when none is given).
+
+    ``journey_agent``, ``graph_provider`` and ``spots_provider`` are supplied by the web app so the
+    interaction agent shares the one journey agent and the already-loaded road graph rather than
+    building its own.
+    """
+    return InteractionServices(config=config, journey_agent=journey_agent,
+                               graph_provider=graph_provider, spots_provider=spots_provider)
 
 
 # --------------------------------------------------------------------------- small helpers

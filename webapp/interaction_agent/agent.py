@@ -37,23 +37,26 @@ from webapp.interaction_agent.config import InteractionConfig
 from webapp.interaction_agent.llm import (BedrockConverseProvider, INTENT_TOOL, JOURNEY_ID_RE,
                                           TOOL_INTENT, ToolCall, build_llm_provider,
                                           detect_followup, detect_intent,
-                                          is_contextual_followup)
+                                          is_contextual_followup, route_arguments)
 from webapp.interaction_agent.memory import ConversationMemory
 from webapp.interaction_agent.prompts import build_system_prompt
 from webapp.interaction_agent.tools import build_default_registry
 
 LOG = logging.getLogger(__name__)
 
-# A grounded turn needs at most: understand -> call a tool -> answer. A small ceiling absorbs a
-# provider that chains a second call without letting a broken one loop forever.
-MAX_STEPS = 4
+# A grounded turn needs at most: understand -> call one or more tools -> answer. A multi-part
+# question can need several rounds (for example resolve places, plan a route, then check the
+# forecast and route incidents), so the ceiling is six -- still small enough that a broken
+# provider cannot loop forever.
+MAX_STEPS = 6
 
 EMPTY_QUESTION_REPLY = "Please ask me something about traffic, your journey or the prediction system."
 
 PROVIDER_ERROR_REPLY = ("I can't reach the language model right now, so I can't answer that. "
                         "The underlying traffic data is unaffected.")
 
-NO_ANSWER_REPLY = "I don't have an answer for that right now."
+NO_ANSWER_REPLY = ("I couldn't work out an answer to that from the available data. If you name the "
+                   "area, journey or route you mean, I can look it up.")
 
 STEP_LIMIT_REPLY = ("I couldn't finish looking that up. Please try rephrasing the question.")
 GROUNDING_RETRY_INSTRUCTION = (
@@ -110,7 +113,13 @@ _ROUTE_NAME_RE = re.compile(
     r"([a-z][a-z0-9'-]*(?:\s+[a-z0-9'-]+){0,4}\s+"
     r"(?:road|street|highway|flyover|bypass|expressway|junction))\b",
     re.IGNORECASE)
-_SOURCE_TOOLS = set(INTENT_TOOL.values()) | {"get_journey"}
+# On-demand route/place tools whose results are live evidence too. Listed explicitly (rather than
+# derived) so adding an intent keyword can never silently widen the grounding source set.
+_ROUTE_SOURCE_TOOLS = (
+    "resolve_location", "plan_route", "get_location_traffic", "get_traffic_forecast",
+    "get_areas_to_avoid", "suggest_departure", "start_journey_monitoring",
+)
+_SOURCE_TOOLS = set(INTENT_TOOL.values()) | {"get_journey"} | set(_ROUTE_SOURCE_TOOLS)
 
 
 def strip_thinking_tags(text: str) -> str:
@@ -121,6 +130,10 @@ def strip_thinking_tags(text: str) -> str:
 
 def _required_tool_call(question, context):
     """Resolve the live source to read before the model can answer a live-data question."""
+    route = route_arguments(question)
+    if route:
+        origin, destination = route
+        return "plan_route", {"origin": origin, "destination": destination}
     match = JOURNEY_ID_RE.search(question or "")
     if match:
         return "get_journey", {"journey_id": match.group(1)}
@@ -177,6 +190,15 @@ def _tool_result_fallback(result):
     tool = result.get("tool")
     availability = result.get("availability")
     data = result.get("data") or {}
+    # On-demand route/place tools already phrase their own outcome -- a plan, a comparison, an
+    # "I couldn't find that place", an unsupported-horizon note or an unavailability note -- so the
+    # headline is returned as-is rather than being replaced by a generic source message.
+    if tool in _ROUTE_SOURCE_TOOLS:
+        headline = str(result.get("headline") or "").strip()
+        details = result.get("details") or []
+        if headline and details and tool in ("get_location_traffic", "get_traffic_forecast"):
+            return headline + " " + str(details[0])
+        return headline or NO_ANSWER_REPLY
     if availability == "stale":
         if tool in ("get_journey", "get_journeys", "get_route_recommendations"):
             return "The latest journey decision is stale, so I can't confirm current journey details."
@@ -275,6 +297,15 @@ def _result_evidence(results):
                 "avg_current_speed_kmh": "observed_speed",
                 "avg_free_flow_speed_kmh": "free_flow_speed",
                 "avg_predicted_speed_kmh": "forecast_speed",
+                # On-demand route / forecast / place tools.
+                "mean_speed_kmh": "speed",
+                "current_kmh": "observed_speed", "predicted_kmh": "forecast_speed",
+                "reference_kmh": "free_flow_speed", "mean_predicted_kmh": "forecast_speed",
+                "avg_delay_min_per_km": "delay",
+                "pct_heavy": "progress", "pct_moderate": "progress", "pct_free": "progress",
+                "route_coverage_pct": "progress", "sensor_coverage_pct": "progress",
+                "horizon_min": "horizon", "max_horizon_min": "horizon",
+                "incident_count": "route_incident_count",
             }.get(key)
             if metric:
                 typed_numbers[metric].add(float(value))
@@ -353,6 +384,14 @@ def _result_evidence(results):
             numbers.add(float(match.group(0).rstrip("%")))
         except ValueError:
             continue
+    # An incident count is a real number whichever scope the sentence attaches it to; scope
+    # correctness is enforced by the dedicated route/city incident classifiers, so a count that
+    # the data supports is accepted under any of the three incident metrics.
+    incident_counts = (typed_numbers["route_incident_count"]
+                       | typed_numbers["city_incident_count"]
+                       | typed_numbers["active_incident_count"])
+    for bucket in ("route_incident_count", "city_incident_count", "active_incident_count"):
+        typed_numbers[bucket] |= incident_counts
     return (evidence, numbers, typed_numbers, journey_ids, statuses, has_recommendation,
             has_journey_result)
 
@@ -398,7 +437,7 @@ def _numeric_metric(text, number_start, number_end):
             or re.search(r"\b(?:after|before)\b.{0,24}"
                          r"\b(?:baseline|promise|expected|schedule)\b", nearby)):
         return "delay"
-    if re.search(r"\b(?:saving|save|saved|gain)\b", nearby):
+    if re.search(r"\b(?:saving|save|saved|gain|faster|slower|quicker|shorter|longer)\b", nearby):
         return "saving"
     if number_text.endswith("%") or re.match(r"\s*%", after):
         return "progress"
@@ -511,7 +550,7 @@ def _has_unsupported_claim(text, results):
     if (_SYSTEM_STATUS_CLAIM_RE.search(text)
             and _unsupported_system_status_claim(text, available_results)):
         return reject("unsupported_system_status_claim")
-    if _FASTEST_CLAIM_RE.search(text):
+    if _FASTEST_CLAIM_RE.search(text) and not _fastest_route_supported(available_results):
         return reject("unsupported_fastest_route_claim")
     journey_id_matches = list(JOURNEY_ID_RE.finditer(text))
     if any(match.group(1) not in journey_ids for match in journey_id_matches):
@@ -589,6 +628,55 @@ def _claims_current_source_data(text, tool):
         )
     if tool == "get_system_status":
         return bool(_SYSTEM_STATUS_CLAIM_RE.search(text))
+    if tool in ("plan_route", "suggest_departure"):
+        return bool(
+            _NUMBER_RE.search(text)
+            or _FASTEST_CLAIM_RE.search(text)
+            or _ALTERNATIVE_CLAIM_RE.search(text)
+            or _ROUTE_INCIDENT_CLAIM_RE.search(text)
+            or re.search(r"\b(?:route|distance|eta|travel\s+time|drive)\b", text, re.IGNORECASE)
+        )
+    if tool == "get_location_traffic":
+        return bool(
+            _NUMBER_RE.search(text)
+            or any(re.search(r"\b%s\b" % re.escape(term), text, re.IGNORECASE)
+                   for term in ("heavy", "moderate", "free-flow", "congested", "blocked",
+                                "slowdown", "slow", "smooth"))
+        )
+    if tool == "get_traffic_forecast":
+        return bool(
+            _NUMBER_RE.search(text)
+            or re.search(r"\b(?:forecast|predicted|horizon)\b", text, re.IGNORECASE)
+        )
+    if tool == "get_areas_to_avoid":
+        return bool(
+            _NUMBER_RE.search(text)
+            or any(re.search(r"\b%s\b" % re.escape(term), text, re.IGNORECASE)
+                   for term in ("heavy", "congested", "blocked", "avoid", "slow"))
+        )
+    if tool == "start_journey_monitoring":
+        return bool(re.search(r"\bmonitor(?:ing|ed)?\b", text, re.IGNORECASE))
+    return False
+
+
+def _fastest_route_supported(results):
+    """True only when a route comparison in this turn actually identified a fastest route.
+
+    A hold/no-switch journey decision, a single planned route, or an area/congestion summary never
+    supports calling a route the fastest: only an on-demand plan that compared two or more routes
+    for the same origin and destination does.
+    """
+    for result in results:
+        if result.get("tool") not in ("plan_route", "suggest_departure"):
+            continue
+        if not result.get("ok", True):
+            continue
+        if result.get("availability") in ("missing", "stale", "unavailable"):
+            continue
+        data = result.get("data") or {}
+        routes = [item for item in data.get("routes") or [] if isinstance(item, dict)]
+        if len(routes) >= 2 and data.get("fastest_rank"):
+            return True
     return False
 
 
@@ -729,6 +817,27 @@ def _unsupported_route_incident_claim(text, results):
 
 
 def _route_incident_fallback(results):
+    # A freshly planned route carries its own route-scoped incidents; prefer that concrete answer
+    # over the monitored-journey wording when the turn planned a route on demand.
+    for plan in reversed([item for item in results
+                          if item.get("tool") == "plan_route" and item.get("ok", True)
+                          and item.get("availability") in ("live", "empty")]):
+        data = plan.get("data") or {}
+        origin = (data.get("origin") or {}).get("name")
+        destination = (data.get("destination") or {}).get("name")
+        label = ("%s to %s" % (origin, destination)) if origin and destination else "that route"
+        count = data.get("incident_count")
+        if isinstance(count, int) and not isinstance(count, bool):
+            if count == 0:
+                return ("No active congestion events are recorded on the route from %s right now. "
+                        "That does not guarantee the road is clear." % label)
+            incidents = [event for event in data.get("incidents") or [] if isinstance(event, dict)]
+            locations = [str(event.get("area") or event.get("anchor_name")) for event in incidents
+                         if event.get("area") or event.get("anchor_name")]
+            detail = (" Reported near: %s." % ", ".join(locations[:3])) if locations else ""
+            incident_word = "incident" if count == 1 else "incidents"
+            return ("%d active congestion %s are recorded on the route from %s.%s"
+                    % (count, incident_word, label, detail))
     journeys, availability = _route_journeys(results)
     current = [item for item in journeys
                if item.get("journey_state") == "active" and not item.get("stale")]
@@ -1051,6 +1160,15 @@ def _places_from(data) -> List[str]:
             if area:
                 places.append(area)
     for area in data.get("areas") or []:
+        if isinstance(area, dict) and area.get("area"):
+            places.append(area["area"])
+    # On-demand route/place tools name an origin, destination or place, so a follow-up like
+    # "what about there?" can reuse it without the traveller restating the location.
+    for key in ("origin", "destination", "place"):
+        item = data.get(key)
+        if isinstance(item, dict) and item.get("name"):
+            places.append(item["name"])
+    for area in data.get("heavy_areas") or []:
         if isinstance(area, dict) and area.get("area"):
             places.append(area["area"])
     return places

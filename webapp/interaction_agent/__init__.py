@@ -44,9 +44,11 @@ The defaults run with no AWS, no Kafka, no Docker and no TensorFlow.
 from webapp.interaction_agent.agent import (AgentReply, InteractionAgent, ToolInvocation,
                                             answer, build_agent, context_update)
 from webapp.interaction_agent.config import ConfigError, InteractionConfig
+from webapp.interaction_agent import geo
 from webapp.interaction_agent.llm import (BedrockConverseProvider, LLMProvider, LLMResponse,
                                           MockLLMProvider, ProviderUnavailable, ToolCall,
-                                          build_llm_provider, detect_followup, detect_intent)
+                                          build_llm_provider, detect_followup, detect_intent,
+                                          route_arguments)
 from webapp.interaction_agent.memory import ConversationMemory, build_memory
 from webapp.interaction_agent.notifications import (NOTIF_INCIDENT, NOTIF_INCIDENT_RESOLVED,
                                                     NOTIF_JOURNEY_COMPLETED, NOTIF_JOURNEY_DELAY,
@@ -57,6 +59,7 @@ from webapp.interaction_agent.notifications import (NOTIF_INCIDENT, NOTIF_INCIDE
                                                     journey_in_progress, process_notifications,
                                                     severity_rank)
 from webapp.interaction_agent.prompts import SYSTEM_PROMPT, build_system_prompt
+from webapp.interaction_agent.route_service import RouteService
 from webapp.interaction_agent.runtime import NotificationRuntime, build_notification_runtime
 from webapp.interaction_agent.security import SessionGuard, build_session_guard, hash_token, new_token
 from webapp.interaction_agent.tools import LiveDataSources, ToolRegistry, build_default_registry
@@ -66,6 +69,7 @@ __all__ = [
     "ConfigError", "InteractionConfig",
     "BedrockConverseProvider", "LLMProvider", "LLMResponse", "MockLLMProvider",
     "ProviderUnavailable", "ToolCall", "build_llm_provider", "detect_followup", "detect_intent",
+    "route_arguments", "geo", "RouteService",
     "ConversationMemory", "build_memory",
     "NOTIF_INCIDENT", "NOTIF_INCIDENT_RESOLVED", "NOTIF_JOURNEY_DELAY", "NOTIF_ROUTE_ALTERNATIVE",
     "NOTIF_JOURNEY_COMPLETED", "NOTIFICATION_TYPES", "Notification", "NotificationStore",

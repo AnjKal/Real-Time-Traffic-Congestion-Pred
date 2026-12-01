@@ -116,7 +116,9 @@ INTENT_TOOL = {
     "congestion": "get_congestion_summary",
 }
 
-# The reverse map, so the agent can record which topic a turn was about for the next follow-up.
+# The reverse map, so the agent can record which topic a turn was about for the next follow-up. The
+# on-demand route/place tools fold onto the existing topics rather than inventing new ones, so a
+# follow-up after a route or place answer still resolves against a topic the mock understands.
 TOOL_INTENT = {
     "get_incidents": "incidents",
     "get_congestion_summary": "congestion",
@@ -124,6 +126,13 @@ TOOL_INTENT = {
     "get_journey": "journey",
     "get_route_recommendations": "alternatives",
     "get_system_status": "system",
+    "resolve_location": "congestion",
+    "plan_route": "journey",
+    "get_location_traffic": "congestion",
+    "get_traffic_forecast": "congestion",
+    "get_areas_to_avoid": "congestion",
+    "suggest_departure": "journey",
+    "start_journey_monitoring": "journey",
 }
 
 # A follow-up like "what about the delay?" carries no topic keyword of its own, so these narrow
@@ -155,6 +164,25 @@ _CONTEXTUAL_FOLLOWUP_RE = re.compile(
 def is_contextual_followup(text: str) -> bool:
     """Whether a question is phrased as a fragment that needs prior conversational context."""
     return bool(_CONTEXTUAL_FOLLOWUP_RE.search(text or ""))
+
+# A route between two named places -- "from X to Y" -- is recognised by its SHAPE, not by a keyword,
+# so "how long does it take from A to B", "what is my ETA from A to B" and "A to B" all map to the
+# same on-demand route request. The mock is not a language model, so it only handles this clear
+# two-place shape; anything vaguer is left to the model.
+_ROUTE_FROM_TO_RE = re.compile(
+    r"\bfrom\s+(?P<origin>[^,.?!]+?)\s+to\s+(?P<destination>[^,.?!]+?)\s*[?.!]*$", re.IGNORECASE)
+
+
+def route_arguments(text: str):
+    """Return ``(origin, destination)`` for a "from X to Y" question, else ``None``."""
+    match = _ROUTE_FROM_TO_RE.search(text or "")
+    if not match:
+        return None
+    origin = match.group("origin").strip()
+    destination = match.group("destination").strip()
+    if not origin or not destination or origin.lower() == destination.lower():
+        return None
+    return origin, destination
 
 CLARIFY = ("I can help with traffic incidents, the current congestion, your journey, alternative "
            "routes, or prediction-system status. Which one would you like to check?")
@@ -212,9 +240,20 @@ class MockLLMProvider(LLMProvider):
     name = "mock"
 
     def converse(self, messages, tools, system="", context=None):
+        text = self._last_user_text(messages)
+        route = route_arguments(text)
         results = self._current_turn_tool_results(messages)
         if results:
-            text = self._last_user_text(messages)
+            # A "from X to Y" question is answered from its route plan, whatever keywords it also
+            # contains ("how long", "eta"), so the route result is preferred over a topic match.
+            if route:
+                planned = next(
+                    (message.get("result") or {} for message in reversed(results)
+                     if message.get("name") == "plan_route"),
+                    None,
+                )
+                if planned is not None:
+                    return LLMResponse(text=self._compose(planned))
             intent = detect_intent(text) or detect_followup(text, context)
             preferred_tool = INTENT_TOOL.get(intent)
             if preferred_tool:
@@ -226,7 +265,11 @@ class MockLLMProvider(LLMProvider):
                 if preferred is not None:
                     return LLMResponse(text=self._compose(preferred))
             return LLMResponse(text=self._compose(results[-1].get("result") or {}))
-        text = self._last_user_text(messages)
+        if route:
+            origin, destination = route
+            return LLMResponse(tool_calls=[ToolCall(
+                name="plan_route", arguments={"origin": origin, "destination": destination},
+                id="call-1")])
         followup_intent = detect_followup(text, context)
         intent = detect_intent(text) or followup_intent
         journey_ids = (context or {}).get("journey_ids") or []

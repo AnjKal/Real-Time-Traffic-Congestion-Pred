@@ -153,7 +153,7 @@ def t_model_service_errors():
     try:
         c = make_client()
         r = c.get("/api/forecast?horizon_min=2")
-        assert r.status_code == 502 and "model_service.py" in r.json()["detail"], r.text
+        assert r.status_code == 502 and "model service" in r.json()["detail"], r.text
     finally:
         requests.get = orig
 

@@ -96,7 +96,8 @@ class LiveDataSources:
     """
 
     def __init__(self, live_dir=DEFAULT_LIVE_DIR, model_service_url="http://127.0.0.1:8001",
-                 timeout=10.0, stale_after_min=10.0, health_fetcher=None):
+                 timeout=10.0, stale_after_min=10.0, health_fetcher=None, forecast_fetcher=None,
+                 graph_provider=None, spots_provider=None):
         self.live_dir = live_dir
         self.incidents_path = os.path.join(live_dir, "incidents.json")
         self.features_path = os.path.join(live_dir, "features.json")
@@ -106,14 +107,18 @@ class LiveDataSources:
         self.timeout = timeout
         self.stale_after_min = stale_after_min
         self._health_fetcher = health_fetcher or self._fetch_health
+        self._forecast_fetcher = forecast_fetcher or self._fetch_forecast
+        self._graph_provider = graph_provider
+        self._spots_provider = spots_provider
 
     @classmethod
-    def from_config(cls, config=None):
+    def from_config(cls, config=None, graph_provider=None, spots_provider=None):
         if config is None:
             from webapp.interaction_agent.config import InteractionConfig
             config = InteractionConfig.from_env()
         return cls(model_service_url=config.model_service_url, timeout=config.request_timeout_s,
-                   stale_after_min=config.stale_after_min)
+                   stale_after_min=config.stale_after_min,
+                   graph_provider=graph_provider, spots_provider=spots_provider)
 
     # -- sources ---------------------------------------------------------------
     def incidents(self):
@@ -170,6 +175,35 @@ class LiveDataSources:
         response = requests.get(self.model_service_url + "/health", timeout=self.timeout)
         response.raise_for_status()
         return response.json()
+
+    # -- routing support (used by RouteService; all lazy, none touched until a route tool runs) --
+    def forecast(self, horizon_min=None):
+        """The model service ``/forecast`` body, or None when it cannot be reached."""
+        try:
+            return self._forecast_fetcher(horizon_min)
+        except Exception:
+            return None
+
+    def _fetch_forecast(self, horizon_min=None):
+        import requests
+        params = None if horizon_min is None else {"horizon_min": int(horizon_min)}
+        response = requests.get(self.model_service_url + "/forecast", params=params,
+                                timeout=self.timeout)
+        response.raise_for_status()
+        return response.json()
+
+    def graph(self):
+        if self._graph_provider is not None:
+            return self._graph_provider()
+        from webapp.osm_graph import get_graph
+        return get_graph()
+
+    def spots(self):
+        if self._spots_provider is not None:
+            return self._spots_provider()
+        import pandas as pd
+        from webapp.osm_graph import SPOTS_PATH
+        return pd.read_csv(SPOTS_PATH)
 
 
 # --------------------------------------------------------------------------- tool handlers
@@ -681,6 +715,74 @@ def get_system_status(sources):
     return _result("get_system_status", availability, headline, data=data)
 
 
+# --------------------------------------------------------------------- route and place tools
+# These reuse webapp.interaction_agent.route_service.RouteService, which plans paths with
+# webapp.routing, prices them with the DCRNN forecast (or real TomTom free-flow speeds when the
+# forecast is unavailable), correlates incidents published by the incident agent, and reads the
+# feature aggregator. In other words the interaction agent consumes Agents 1 and 2 instead of
+# re-deriving routing, prediction or incident logic.
+
+def _service_result(name, result):
+    """Normalise a RouteService result into the tool-result shape the agent expects."""
+    if not isinstance(result, dict):
+        return _result(name, "unavailable", "The '%s' tool returned no result." % name,
+                       ok=False, error="empty service result")
+    shaped = dict(result)
+    shaped["tool"] = name
+    shaped.setdefault("ok", True)
+    shaped.setdefault("availability", "live" if shaped.get("ok", True) else "unavailable")
+    shaped.setdefault("details", [])
+    shaped.setdefault("data", {})
+    shaped.setdefault("error", None)
+    return shaped
+
+
+def resolve_location(service, query):
+    matches = service.resolve(query)
+    if not matches:
+        return _result("resolve_location", "missing",
+                       "I couldn't find '%s' among the places I know in Bangalore. Could you give "
+                       "a landmark, area or main junction?" % query,
+                       data={"query": query, "candidates": []})
+    return _result("resolve_location", "live",
+                   "I matched '%s' to %s."
+                   % (query, ", ".join(item["name"] for item in matches[:3])),
+                   ["%s%s" % (item["name"], " (%s)" % item["area"] if item.get("area") else "")
+                    for item in matches[:5]],
+                   {"query": query, "candidates": matches})
+
+
+def plan_route(service, origin, destination, alternatives=True, horizon_min=None):
+    return _service_result("plan_route", service.plan(origin, destination,
+                                                      alternatives=alternatives,
+                                                      horizon_min=horizon_min))
+
+
+def get_location_traffic(service, place):
+    return _service_result("get_location_traffic", service.location_traffic(place))
+
+
+def get_traffic_forecast(service, place=None, horizon_min=None):
+    return _service_result("get_traffic_forecast",
+                           service.traffic_forecast(place=place, horizon_min=horizon_min))
+
+
+def get_areas_to_avoid(service):
+    return _service_result("get_areas_to_avoid", service.areas_to_avoid())
+
+
+def suggest_departure(service, origin, destination):
+    return _service_result("suggest_departure", service.suggest_departure(origin, destination))
+
+
+def start_journey_monitoring(service, origin, destination, confirmed=False, horizon_min=None,
+                             label=None, rank=1):
+    return _service_result("start_journey_monitoring",
+                           service.start_monitoring(origin, destination, horizon_min=horizon_min,
+                                                    confirmed=bool(confirmed), label=label,
+                                                    rank=rank))
+
+
 # --------------------------------------------------------------------------- registry
 
 @dataclass
@@ -726,9 +828,18 @@ class ToolRegistry:
                            error=str(exc))
 
 
-def build_default_registry(data_sources=None):
-    """The read-only tools the interaction agent may use."""
+def build_default_registry(data_sources=None, route_service=None, journey_agent=None):
+    """The read-only tools the interaction agent may use.
+
+    ``data_sources`` is the published-data read layer. ``route_service`` -- or, when omitted, a
+    :class:`RouteService` built over ``data_sources`` -- supplies the on-demand route, ETA,
+    forecast and place tools. ``journey_agent`` is optional and used only to start monitoring after
+    a confirmed request; every other tool works without it.
+    """
     sources = data_sources or LiveDataSources.from_config()
+    if route_service is None:
+        from webapp.interaction_agent.route_service import RouteService
+        route_service = RouteService.from_sources(sources, journey_agent=journey_agent)
     registry = ToolRegistry()
     registry.register(
         "get_system_status",
@@ -774,4 +885,87 @@ def build_default_registry(data_sources=None):
         "why the journey agent is holding or recommending a route. A hold/no-switch decision does "
         "not mean the current route is the fastest.",
         NO_ARGS_SCHEMA, lambda: get_route_recommendations(sources))
+    registry.register(
+        "resolve_location",
+        "Resolve a free-text Bangalore place -- a name, area, landmark, common abbreviation or a "
+        "misspelling -- onto a real location. Use it before routing when a place is ambiguous or "
+        "unrecognised, and to check which place the user meant. Returns candidate places, best "
+        "first, each with its area.",
+        {"type": "object",
+         "properties": {"query": {"type": "string",
+                                  "description": "The place text to resolve."}},
+         "required": ["query"]},
+        lambda query: resolve_location(route_service, query))
+    registry.register(
+        "plan_route",
+        "Plan a driving route between two Bangalore places and return its distance, a traffic-aware "
+        "ETA (or a clearly-labelled free-flow estimate when no forecast is available), the fastest "
+        "route, alternative routes with their time difference, and any congestion events recorded on "
+        "the fastest route's junctions. Use this for any journey / ETA / distance / directions "
+        "question between two places, including routes never selected on the dashboard. This only "
+        "estimates: it never starts journey monitoring.",
+        {"type": "object",
+         "properties": {
+             "origin": {"type": "string",
+                        "description": "Start place, e.g. 'RV College of Engineering'."},
+             "destination": {"type": "string", "description": "End place, e.g. 'Silk Board'."},
+             "alternatives": {"type": "boolean",
+                              "description": "Include alternative routes (default true)."},
+             "horizon_min": {"type": "integer",
+                             "description": "Forecast horizon in minutes; omit for the nearest "
+                                            "available."}},
+         "required": ["origin", "destination"]},
+        lambda origin, destination, alternatives=True, horizon_min=None:
+            plan_route(route_service, origin, destination, alternatives, horizon_min))
+    registry.register(
+        "get_location_traffic",
+        "Current observed (TomTom) and predicted (DCRNN) traffic for one named place, plus any "
+        "congestion events near it. Use for 'how is traffic near X' / 'how busy is X' questions.",
+        {"type": "object",
+         "properties": {"place": {"type": "string", "description": "The place to look up."}},
+         "required": ["place"]},
+        lambda place: get_location_traffic(route_service, place))
+    registry.register(
+        "get_traffic_forecast",
+        "DCRNN traffic forecast for a place -- or a city-wide summary when no place is given -- at "
+        "one of the horizons the pipeline actually provides. Use for 'what will traffic look like "
+        "in N minutes' questions. An unsupported horizon is reported, never invented.",
+        {"type": "object",
+         "properties": {
+             "place": {"type": "string",
+                       "description": "Place to forecast; omit for a city-wide summary."},
+             "horizon_min": {"type": "integer", "description": "Forecast horizon in minutes."}}},
+        lambda place=None, horizon_min=None: get_traffic_forecast(route_service, place, horizon_min))
+    registry.register(
+        "get_areas_to_avoid",
+        "Areas currently reporting heavy congestion and severe open congestion events, from the "
+        "feature aggregator and the incident monitoring agent. Use for 'which areas or roads should "
+        "I avoid' questions.",
+        NO_ARGS_SCHEMA, lambda: get_areas_to_avoid(route_service))
+    registry.register(
+        "suggest_departure",
+        "Advice on when to leave for a route, grounded strictly in the forecast horizons the "
+        "pipeline provides. Use for 'when should I leave' / 'what time should I go' questions.",
+        {"type": "object",
+         "properties": {"origin": {"type": "string"}, "destination": {"type": "string"}},
+         "required": ["origin", "destination"]},
+        lambda origin, destination: suggest_departure(route_service, origin, destination))
+    registry.register(
+        "start_journey_monitoring",
+        "Start watching a route so the journey intelligence agent tracks it and can send proactive "
+        "alerts. This MODIFIES state: call it first with confirmed=false to present the plan and ask "
+        "the user to confirm; call it again with confirmed=true only after the user has clearly "
+        "agreed. A route estimate must never start monitoring on its own.",
+        {"type": "object",
+         "properties": {
+             "origin": {"type": "string"}, "destination": {"type": "string"},
+             "confirmed": {"type": "boolean",
+                           "description": "true ONLY after the user has explicitly agreed."},
+             "horizon_min": {"type": "integer"}, "label": {"type": "string"},
+             "rank": {"type": "integer",
+                      "description": "Which ranked route to watch (1 = fastest)."}},
+         "required": ["origin", "destination"]},
+        lambda origin, destination, confirmed=False, horizon_min=None, label=None, rank=1:
+            start_journey_monitoring(route_service, origin, destination, confirmed, horizon_min,
+                                     label, rank))
     return registry

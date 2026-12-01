@@ -342,7 +342,11 @@ class TestTools(unittest.TestCase):
         registry = build_default_registry(FakeSources())
         self.assertEqual(registry.names(), ["get_system_status", "get_incidents",
                                             "get_congestion_summary", "get_journeys",
-                                            "get_journey", "get_route_recommendations"])
+                                            "get_journey", "get_route_recommendations",
+                                            "resolve_location", "plan_route",
+                                            "get_location_traffic", "get_traffic_forecast",
+                                            "get_areas_to_avoid", "suggest_departure",
+                                            "start_journey_monitoring"])
         for spec in registry.specs():
             self.assertIn("toolSpec", spec)
             self.assertIn("inputSchema", spec["toolSpec"])
