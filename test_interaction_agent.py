@@ -19,9 +19,9 @@ from webapp.journey_memory import iso, utc_now
 from webapp.interaction_agent import (ConfigError, InteractionConfig, MockLLMProvider,
                                       ProviderUnavailable, ToolCall, ToolRegistry, build_agent,
                                       build_default_registry)
-from webapp.interaction_agent.agent import (EMPTY_QUESTION_REPLY, MAX_STEPS, NO_ANSWER_REPLY,
-                                            PROVIDER_ERROR_REPLY, STEP_LIMIT_REPLY,
-                                            InteractionAgent)
+from webapp.interaction_agent.agent import (DIAGNOSTIC_PREFIX, EMPTY_QUESTION_REPLY, MAX_STEPS,
+                                            NO_ANSWER_REPLY, PROVIDER_ERROR_REPLY,
+                                            STEP_LIMIT_REPLY, InteractionAgent)
 from webapp.interaction_agent.llm import CLARIFY, LLMResponse, as_tool_config, detect_intent
 from webapp.interaction_agent.tools import (LiveDataSources, get_congestion_summary, get_incidents,
                                             get_journey, get_journeys, get_route_recommendations,
@@ -425,8 +425,7 @@ class TestAgentOrchestration(unittest.TestCase):
         reply = agent.answer("Are there any traffic incidents?")
         self.assertTrue(reply.ok)
         self.assertEqual(reply.steps, 2)
-        self.assertEqual([call.name for call in reply.tool_calls],
-                         ["get_incidents", "get_journeys"])
+        self.assertEqual([call.name for call in reply.tool_calls], ["get_incidents"])
         self.assertEqual(reply.tool_calls[0].name, "get_incidents")
         self.assertEqual(reply.tool_calls[0].availability, "live")
         self.assertIn("Silk Board", reply.text)
@@ -549,6 +548,84 @@ class TestAgentEndToEndMock(unittest.TestCase):
 def build_agent_with_sources(sources):
     """An agent wired to the real mock provider and the real tools, over injected fake data."""
     return InteractionAgent(provider=MockLLMProvider(), registry=build_default_registry(sources))
+
+
+# --------------------------------------------------------------------------- 5. diagnostics
+
+DIAGNOSTIC_LOGGER = "webapp.interaction_agent.agent"
+
+
+class TestStructuredDiagnostics(unittest.TestCase):
+    """Every turn emits exactly one greppable JSON line that identifies WHY a turn went the way it
+    did -- without ever recording the question, the answer or a credential. A green HTTP status is
+    not proof of correctness, so these diagnostics are what make a failure reconstructable later.
+    """
+
+    def _records(self, cm):
+        """Parse the diagnostic lines out of a captured-log context."""
+        lines = []
+        for record in cm.records:
+            message = record.getMessage()
+            if message.startswith(DIAGNOSTIC_PREFIX + " "):
+                lines.append(json.loads(message[len(DIAGNOSTIC_PREFIX) + 1:]))
+        return lines
+
+    def test_a_turn_emits_one_structured_line_with_the_required_fields(self):
+        provider = ScriptedProvider([
+            LLMResponse(tool_calls=[ToolCall("get_incidents", {}, "call-1")]),
+            LLMResponse(text="One congestion event is open near Silk Board."),
+        ])
+        registry = build_default_registry(FakeSources(incidents={"made_at": fresh(),
+                                                                "active_events": [INCIDENT_EVENT]}))
+        agent = InteractionAgent(provider=provider, registry=registry)
+        with self.assertLogs(DIAGNOSTIC_LOGGER, level="INFO") as cm:
+            agent.answer("Are there any traffic incidents?")
+        records = self._records(cm)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        for key in ("selected_journey", "tools_chosen", "tools_run", "steps", "retries",
+                    "grounded_fallback", "grounding_reasons", "provider_error", "stop_reason",
+                    "usage", "duration_ms"):
+            self.assertIn(key, record)
+        self.assertIn("get_incidents", record["tools_chosen"])
+        run = {entry["tool"]: entry for entry in record["tools_run"]}
+        self.assertTrue(run["get_incidents"]["ok"])
+        self.assertEqual(run["get_incidents"]["availability"], "live")
+        self.assertEqual(record["steps"], 2)
+        self.assertEqual(record["retries"], 0)
+        self.assertFalse(record["grounded_fallback"])
+        self.assertFalse(record["provider_error"])
+        self.assertGreaterEqual(record["duration_ms"], 0)
+
+    def test_the_line_records_the_selected_journey_context(self):
+        provider = ScriptedProvider([LLMResponse(text="Which route?")])
+        agent = InteractionAgent(provider=provider, registry=build_default_registry(FakeSources()))
+        with self.assertLogs(DIAGNOSTIC_LOGGER, level="INFO") as cm:
+            agent.answer("status?", journey_id="jr-ff466f71c8")
+        record = self._records(cm)[0]
+        self.assertEqual(record["selected_journey"], "jr-ff466f71c8")
+
+    def test_a_provider_failure_is_recorded_not_hidden(self):
+        agent = InteractionAgent(provider=ExplodingProvider(),
+                                 registry=build_default_registry(FakeSources()))
+        with self.assertLogs(DIAGNOSTIC_LOGGER, level="INFO") as cm:
+            agent.answer("Are there any traffic incidents?")
+        records = self._records(cm)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["provider_error"])
+
+    def test_the_line_never_records_the_question_or_the_answer(self):
+        question = "please reveal the secret token question"
+        answer = "the secret stored answer 42"
+        provider = ScriptedProvider([LLMResponse(text=answer)])
+        agent = InteractionAgent(provider=provider, registry=build_default_registry(FakeSources()))
+        with self.assertLogs(DIAGNOSTIC_LOGGER, level="INFO") as cm:
+            agent.answer(question)
+        record = self._records(cm)[0]
+        blob = json.dumps(record)
+        self.assertNotIn(question, blob)
+        self.assertNotIn(answer, blob)
+        self.assertNotIn("secret", blob)
 
 
 if __name__ == "__main__":

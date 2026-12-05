@@ -7,7 +7,9 @@ from datetime import timedelta
 from webapp.interaction_agent import (ConversationMemory, InteractionAgent, InteractionConfig,
                                       LLMResponse, LiveDataSources, MockLLMProvider,
                                       build_default_registry)
-from webapp.interaction_agent.agent import (_has_unsupported_claim, _tool_fallback,
+from webapp.interaction_agent.agent import (GroundingFact, _alternative_check_failed,
+                                            _alternative_route_fallback, _has_unsupported_claim,
+                                            _numbers_match, _result_evidence, _tool_fallback,
                                             strip_thinking_tags)
 from webapp.interaction_agent.tools import (get_incidents, get_journey, get_journeys,
                                             get_route_recommendations)
@@ -206,6 +208,39 @@ class TestProducerSnapshotContracts(GroundingTestCase):
         self.assertEqual(result, "Home to Office: active, action hold")
         self.assertNotIn("best", result.lower())
 
+    def test_fallback_does_not_concatenate_several_tool_summaries(self):
+        result = _tool_fallback([
+            {"tool": "get_incidents", "ok": True, "availability": "live",
+             "headline": "Three congestion events are open.",
+             "details": ["First event."]},
+            {"tool": "get_journeys", "ok": True, "availability": "live",
+             "data": {"journeys": [{"journey_state": "active", "stale": False,
+                                    "rationale": "Your route still holds."}]}},
+        ], ["get_incidents", "get_journeys"])
+
+        self.assertEqual(result, "Three congestion events are open. First event.")
+        self.assertNotIn("route still holds", result)
+
+    def test_fallback_prefers_a_specific_answer_over_a_generic_notice(self):
+        result = _tool_fallback([
+            {"tool": "get_incidents", "ok": True, "availability": "missing",
+             "headline": "Incidents have not been published."},
+            {"tool": "get_journeys", "ok": True, "availability": "live",
+             "data": {"journeys": [{"journey_state": "active", "stale": False,
+                                    "rationale": "Your route still holds."}]}},
+        ], ["get_incidents", "get_journeys"])
+
+        self.assertEqual(result, "Your route still holds.")
+
+    def test_fallback_returns_a_generic_notice_when_that_is_all_there_is(self):
+        result = _tool_fallback([
+            {"tool": "get_journey", "ok": True, "availability": "stale",
+             "data": {"journey": {"journey_state": "active", "stale": True}}},
+        ], ["get_journey"])
+
+        self.assertEqual(
+            result, "The latest journey decision is stale, so I can't confirm current journey details.")
+
     def test_incident_snapshot_separates_observation_and_pipeline_test_forecast(self):
         now = iso(utc_now())
         event = {
@@ -284,7 +319,7 @@ class TestProducerSnapshotContracts(GroundingTestCase):
                 "What is the current speed in Koramangala?")
 
         self.assertNotIn("Observed TomTom speed in Koramangala is 10", reply.text)
-        self.assertIn("observed TomTom speed 12.0 km/h", reply.text)
+        self.assertIn("observed TomTom 12.0 km/h", reply.text)
         self.assertIn("DCRNN forecast 10.0 km/h", reply.text)
 
     def test_system_readiness_claim_must_match_health_data(self):
@@ -501,6 +536,284 @@ class TestLiveGrounding(GroundingTestCase):
         self.assertNotIn("thinking", memory.history(session_id)[-1]["content"].lower())
         self.assertNotIn("hidden reasoning", memory.history(session_id)[-1]["content"])
         self.assertEqual(strip_thinking_tags("Answer</thinking>"), "Answer")
+
+
+class TestOutputHygiene(unittest.TestCase):
+    """Nova reasons in <thinking> and may wrap the answer in <response>; only the answer survives."""
+
+    def test_response_wrapper_is_removed_but_its_contents_are_kept(self):
+        self.assertEqual(strip_thinking_tags("<response>Your journey is active.</response>"),
+                         "Your journey is active.")
+
+    def test_reasoning_block_is_dropped_and_the_wrapped_answer_is_kept(self):
+        self.assertEqual(
+            strip_thinking_tags("<thinking>hidden steps</thinking>"
+                                "<response>Your ETA is 20 minutes.</response>"),
+            "Your ETA is 20 minutes.")
+
+    def test_unclosed_reasoning_block_removes_everything_after_it(self):
+        self.assertEqual(strip_thinking_tags("Answer<thinking>and then some reasoning"),
+                         "Answer")
+
+    def test_stray_control_tag_is_removed(self):
+        self.assertEqual(strip_thinking_tags("Answer</response>"), "Answer")
+
+
+class TestGroundingToleranceAndRelevance(GroundingTestCase):
+    """Stage 3: the grounding gate must tolerate rounding and must judge relevance, not only facts."""
+
+    def test_rounding_a_reported_figure_is_accepted(self):
+        self.write_journeys()
+        source = get_journeys(self.sources)
+
+        # 25.7 min said as "about 26 minutes", and 17.2 min said as "about 17 minutes remaining".
+        self.assertFalse(_has_unsupported_claim(
+            "The total ETA is about 26 minutes, with roughly 17 minutes remaining.", [source]))
+
+    def test_a_materially_different_figure_is_still_rejected(self):
+        self.write_journeys()
+        source = get_journeys(self.sources)
+
+        self.assertTrue(_has_unsupported_claim("The total ETA is 40 minutes.", [source]))
+        self.assertTrue(_has_unsupported_claim("You have 45 minutes remaining.", [source]))
+
+    def test_tolerance_is_near_not_exact(self):
+        self.assertTrue(_numbers_match(26.0, 25.7))
+        self.assertTrue(_numbers_match(17.0, 17.2))
+        self.assertFalse(_numbers_match(40.0, 25.7))
+        self.assertFalse(_numbers_match(45.0, 17.2))
+
+    def test_structured_facts_carry_unit_scope_source_and_freshness(self):
+        self.write_journeys()
+        (_, _, _, _, _, _, _, facts) = _result_evidence([get_journeys(self.sources)])
+
+        by_metric = {fact.metric: fact for fact in facts}
+        self.assertIn("eta", by_metric)
+        self.assertEqual(by_metric["eta"].unit, "min")
+        self.assertEqual(by_metric["eta"].scope, "journey")
+        self.assertEqual(by_metric["eta"].source, "get_journeys")
+        self.assertTrue(by_metric["eta"].fresh)
+        self.assertIsInstance(by_metric["eta"], GroundingFact)
+
+    def test_generic_non_answer_to_a_real_question_is_rejected(self):
+        self.write_journeys()
+        source = get_journeys(self.sources)
+
+        self.assertTrue(_has_unsupported_claim(
+            "I can help you with traffic, journey and prediction questions.", [source],
+            question="What is my ETA?"))
+
+    def test_a_stated_limitation_is_still_a_relevant_answer(self):
+        self.write_journeys()
+        source = get_journeys(self.sources)
+
+        self.assertFalse(_has_unsupported_claim(
+            "I can't confirm the ETA right now.", [source], question="What is my ETA?"))
+
+    def test_relevance_is_only_judged_when_the_question_is_supplied(self):
+        self.write_journeys()
+        source = get_journeys(self.sources)
+
+        # Without a question (the pre-Stage-3 call shape) a content-free reply is not rejected.
+        self.assertFalse(_has_unsupported_claim(
+            "I can help you with traffic, journey and prediction questions.", [source]))
+
+    def test_missing_journey_does_not_invalidate_live_location_traffic(self):
+        missing_journey = {
+            "tool": "get_journey", "ok": True, "availability": "missing",
+            "data": {"requested_journey_id": JOURNEY_ID},
+        }
+        live_location = {
+            "tool": "get_location_traffic", "ok": True, "availability": "live",
+            "headline": "Here is the current traffic around Hebbal.",
+            "details": ["Hebbal: heavy; observed TomTom speed 12 km/h."],
+            "data": {"place": {"name": "Hebbal"},
+                     "forecast": {"current_kmh": 12.0, "band": "heavy"}},
+        }
+        self.assertFalse(_has_unsupported_claim(
+            "Traffic at Hebbal is heavy, with an observed speed of 12 km/h.",
+            [missing_journey, live_location], question="What is the traffic at Hebbal?"))
+
+    def test_location_answer_cannot_borrow_a_journey_eta(self):
+        self.write_journeys()
+        missing_journey = {
+            "tool": "get_journey", "ok": True, "availability": "missing",
+            "data": {"requested_journey_id": JOURNEY_ID},
+        }
+        live_location = {
+            "tool": "get_location_traffic", "ok": True, "availability": "live",
+            "headline": "Traffic near Hebbal is heavy.",
+            "details": ["Observed TomTom speed 17.2 km/h."],
+            "data": {"place": {"name": "Hebbal"}, "forecast": {"current_kmh": 17.2}},
+        }
+        self.assertTrue(_has_unsupported_claim(
+            "Your monitored journey has 17.2 minutes remaining.",
+            [missing_journey, live_location], question="What is the traffic at Hebbal?",
+            selected_journey_id=JOURNEY_ID))
+        live_journey = {
+            "tool": "get_journey", "ok": True, "availability": "live",
+            "data": {"journey": {"journey_id": JOURNEY_ID,
+                                 "remaining_eta_min": 17.2}},
+        }
+        self.assertTrue(_has_unsupported_claim(
+            "Traffic at Hebbal is heavy; your monitored journey has 17 minutes remaining.",
+            [live_journey, live_location], question="What is the traffic at Hebbal?",
+            selected_journey_id=JOURNEY_ID))
+
+    def test_fallback_does_not_substitute_a_journey_for_location_traffic(self):
+        journey = {
+            "tool": "get_journey", "ok": True, "availability": "live",
+            "headline": "Your monitored journey has 17.2 minutes remaining.",
+            "data": {"journey": {"journey_id": JOURNEY_ID, "remaining_eta_min": 17.2}},
+        }
+        answer = _tool_fallback(
+            [journey], ["get_location_traffic"], question="What is the traffic at Hebbal?")
+        self.assertIn("traffic evidence", answer.lower())
+        self.assertNotIn("journey", answer.lower())
+
+    def test_journey_claims_are_bound_to_authoritative_id_and_endpoints(self):
+        journey = {
+            "tool": "get_journey", "ok": True, "availability": "live",
+            "data": {"journey": {
+                "journey_id": JOURNEY_ID, "journey_state": "active",
+                "origin": "Kengeri", "destination": "RV College",
+                "remaining_eta_min": 25.7,
+            }},
+        }
+        question = "What is my monitored journey ETA?"
+        self.assertFalse(_has_unsupported_claim(
+            "Your monitored journey from Kengeri to RV College has about 26 minutes remaining.",
+            [journey], question=question, selected_journey_id=JOURNEY_ID))
+        self.assertTrue(_has_unsupported_claim(
+            "Your monitored journey from RV College to Kengeri has about 26 minutes remaining.",
+            [journey], question=question, selected_journey_id=JOURNEY_ID))
+
+    def test_journey_endpoints_are_not_inferred_when_agent_two_does_not_publish_them(self):
+        journey = {
+            "tool": "get_journey", "ok": True, "availability": "live",
+            "data": {"journey": {"journey_id": JOURNEY_ID, "journey_state": "active",
+                                 "remaining_eta_min": 25.7}},
+        }
+        self.assertTrue(_has_unsupported_claim(
+            "Your monitored journey from Kengeri to RV College has about 26 minutes remaining.",
+            [journey], question="What is my monitored journey ETA?",
+            selected_journey_id=JOURNEY_ID))
+        self.assertTrue(_has_unsupported_claim(
+            "Your monitored journey is Kengeri to RV College with about 26 minutes remaining.",
+            [journey], question="What is my monitored journey ETA?",
+            selected_journey_id=JOURNEY_ID))
+
+
+class TestAlternativeRouteFallback(GroundingTestCase):
+    """Stage 4: an unsupported alternative-route claim falls back to a grounded line that keeps
+    "no alternative was found" apart from "the alternative data could not be checked"."""
+
+    def _write_decision(self, action="hold", alternative=None, find_ok=True,
+                        find_skipped=False, find_summary="3 searched, 0 usable"):
+        state = _journey_state()
+        decision = state["decisions"][JOURNEY_ID][0]
+        decision["action"] = action
+        decision["alternative"] = alternative
+        decision["tool_calls"] = [
+            {"tool": "score_current_route", "ok": True, "summary": "17.2 min left"},
+            {"tool": "check_incidents_on_route", "ok": True,
+             "summary": "0 reported and 0 watched on the road ahead"},
+            {"tool": "find_alternatives", "ok": find_ok,
+             "skipped": True if find_skipped else None, "summary": find_summary},
+        ]
+        self.write("journey_state.json", state)
+        self.write("journey_switches.json", {"switch_count": 0, "switches": []})
+        return state
+
+    def test_no_alternative_found_is_distinct_from_cannot_confirm(self):
+        self.write_journeys()
+        recommendations = get_route_recommendations(self.sources)
+
+        text = _alternative_route_fallback([recommendations])
+
+        self.assertIn("not recommending an alternative route", text)
+        self.assertNotIn("can't confirm", text.lower())
+
+    def test_failed_alternative_search_reports_cannot_confirm(self):
+        self._write_decision(find_ok=False, find_summary="the road graph could not be searched")
+        recommendations = get_route_recommendations(self.sources)
+
+        text = _alternative_route_fallback([recommendations])
+
+        self.assertIn("could not evaluate alternative routes", text)
+        self.assertIn("can't confirm", text.lower())
+
+    def test_missing_snapshot_reports_data_not_published(self):
+        journeys = get_journeys(self.sources)
+        self.assertEqual(journeys["availability"], "missing")
+
+        text = _alternative_route_fallback([journeys])
+
+        self.assertIn("not been published", text)
+
+    def test_empty_snapshot_reports_no_journey_to_compare_against(self):
+        self.write("journey_state.json",
+                   {"updated_at": iso(utc_now()), "journeys": {}, "decisions": {}})
+        self.write("journey_switches.json", {"switch_count": 0, "switches": []})
+        recommendations = get_route_recommendations(self.sources)
+        self.assertEqual(recommendations["availability"], "empty")
+
+        text = _alternative_route_fallback([recommendations])
+
+        self.assertIn("not watching a journey", text)
+
+    def test_live_recommendation_is_stated_with_its_gain(self):
+        self._write_decision(action="recommend_switch", alternative={
+            "rank": 1, "eta_min": 22.0, "remaining_eta_min": 13.5, "gain_min": 3.7,
+            "gain_pct": 21.6, "total_length_km": 15.1, "turn_off_after_km": 2.0})
+        recommendations = get_route_recommendations(self.sources)
+
+        text = _alternative_route_fallback([recommendations])
+
+        self.assertIn("A faster route is recommended", text)
+        self.assertIn("3.7", text)
+
+    def test_turn_answer_replaces_an_unsupported_alternative_claim(self):
+        self.write_journeys()
+        provider = FixedProvider("There is a faster route that saves 12 minutes.")
+
+        reply = self.agent(provider).answer("Is there a faster route for my journey?")
+
+        self.assertNotIn("12 minutes", reply.text)
+        self.assertIn("not recommending an alternative route", reply.text)
+
+    def test_alternative_check_helper_reads_only_the_structured_trace(self):
+        self.assertFalse(_alternative_check_failed({"evaluation": [
+            {"tool": "find_alternatives", "ok": True, "summary": "3 searched, 0 usable"}]}))
+        self.assertFalse(_alternative_check_failed({"evaluation": [
+            {"tool": "find_alternatives", "ok": True, "skipped": True,
+             "summary": "too close to the destination to be worth rerouting"}]}))
+        self.assertTrue(_alternative_check_failed({"evaluation": [
+            {"tool": "find_alternatives", "ok": False,
+             "summary": "the road graph could not be searched"}]}))
+        self.assertFalse(_alternative_check_failed({}))
+
+    def test_structured_alternative_state_distinguishes_outcomes(self):
+        self.write_journeys()
+        journey = get_journey(self.sources, JOURNEY_ID)["data"]["journey"]
+        self.assertEqual(journey["alternative_state"], "not_checked")
+
+        self._write_decision(find_ok=True, find_summary="3 searched, 0 usable")
+        journey = get_journey(self.sources, JOURNEY_ID)["data"]["journey"]
+        self.assertEqual(journey["alternative_state"], "none")
+
+        self._write_decision(find_ok=False, find_summary="could not search the graph")
+        journey = get_journey(self.sources, JOURNEY_ID)["data"]["journey"]
+        self.assertEqual(journey["alternative_state"], "unavailable")
+
+        self._write_decision(action="recommend_switch",
+                             alternative={"rank": 1, "gain_min": 3.7})
+        journey = get_journey(self.sources, JOURNEY_ID)["data"]["journey"]
+        self.assertEqual(journey["alternative_state"], "recommended")
+
+        recommendations = get_route_recommendations(self.sources)
+        self.assertEqual(recommendations["data"]["decisions"][0]["alternative_state"],
+                         "recommended")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
 Every test uses a temporary SQLite database (or none at all). Nothing here touches the runtime
 database, AWS, Kafka, Docker or the network.
 """
+import json
 import os
 import sqlite3
 import sys
@@ -821,6 +822,117 @@ class TestContextUpdate(unittest.TestCase):
 
     def test_nothing_is_invented_when_no_tool_ran(self):
         self.assertEqual(context_update("hello", [], []), {})
+
+
+# --------------------------------------------------------------------------- 14. selected journey
+
+COMPLETED_JOURNEY = dict(JOURNEY, status="arrived",
+                         decision=dict(JOURNEY["decision"], action="arrived"))
+
+
+class TestSelectedJourneyPersistence(MemoryTestCase):
+    """The dashboard selection is carried across turns, but never kept past its journey."""
+
+    def test_selection_is_remembered_for_a_later_turn(self):
+        sources = FakeSources(incidents={"made_at": fresh(), "active_events": [INCIDENT_EVENT]},
+                              journeys=[JOURNEY])
+        memory = self.make_memory()
+        agent = self.agent_with(sources, memory)
+        session = agent.new_session()
+
+        # Turn 1 is about congestion: it never resolves the journey, so nothing else would record it.
+        agent.answer("How busy is it right now?", session_id=session, journey_id=JOURNEY_ID)
+        self.assertEqual(memory.get_context(session).get("selected_journey_id"), JOURNEY_ID)
+
+        # Turn 2 names no journey at all: only the remembered selection can resolve "my journey".
+        second = agent.answer("What is the status of my journey?", session_id=session)
+        used = [call for call in second.tool_calls if call.name == "get_journey"]
+        self.assertTrue(used)
+        self.assertEqual(used[0].arguments, {"journey_id": JOURNEY_ID})
+
+    def test_a_completed_journey_is_dropped_from_context(self):
+        sources = FakeSources(journeys=[COMPLETED_JOURNEY])
+        memory = self.make_memory()
+        agent = self.agent_with(sources, memory)
+        session = agent.new_session()
+
+        agent.answer("What is the status of my journey?", session_id=session, journey_id=JOURNEY_ID)
+        self.assertNotIn("selected_journey_id", memory.get_context(session))
+
+    def test_an_active_journey_stays_selected(self):
+        sources = FakeSources(journeys=[JOURNEY])
+        memory = self.make_memory()
+        agent = self.agent_with(sources, memory)
+        session = agent.new_session()
+
+        agent.answer("What is the status of my journey?", session_id=session, journey_id=JOURNEY_ID)
+        self.assertEqual(memory.get_context(session).get("selected_journey_id"), JOURNEY_ID)
+
+    def test_context_never_holds_tool_results(self):
+        sources = FakeSources(incidents={"made_at": fresh(), "active_events": [INCIDENT_EVENT]})
+        memory = self.make_memory()
+        agent = self.agent_with(sources, memory)
+        session = agent.new_session()
+        agent.answer("Are there any traffic incidents?", session_id=session)
+
+        context = memory.get_context(session)
+        self.assertNotIn("data", context)
+        self.assertNotIn("active_events", json.dumps(context))
+        self.assertNotIn("Silk Board Junction", json.dumps(context))  # only the recall key, not the record
+
+    def test_context_does_not_stop_fresh_tool_reads(self):
+        sources = FakeSources(incidents={"made_at": fresh(), "active_events": [INCIDENT_EVENT]})
+        memory = self.make_memory()
+        agent = self.agent_with(sources, memory)
+        session = agent.new_session()
+        agent.answer("Are there any traffic incidents?", session_id=session)
+        agent.answer("Where are they?", session_id=session)
+        self.assertEqual(sources.incident_reads, 2)              # never answered from memory
+
+
+class TestLastAnswerGrounded(MemoryTestCase):
+    """A fallback answer must be flagged so a later turn is not misled by it."""
+
+    def test_a_real_answer_is_recorded_as_grounded(self):
+        sources = FakeSources(incidents={"made_at": fresh(), "active_events": [INCIDENT_EVENT]})
+        memory = self.make_memory()
+        agent = self.agent_with(sources, memory)
+        session = agent.new_session()
+        agent.answer("Are there any traffic incidents?", session_id=session)
+        self.assertIs(memory.get_context(session).get("last_answer_grounded"), True)
+
+    def test_a_fallback_turn_is_recorded_as_not_grounded(self):
+        class EmptyProvider(object):
+            name = "empty"
+
+            def converse(self, messages, tools, system="", context=None):
+                return LLMResponse(text="")                    # nothing answerable came back
+
+        sources = FakeSources(journeys=[JOURNEY])
+        memory = self.make_memory()
+        agent = self.agent_with(sources, memory, provider=EmptyProvider())
+        session = agent.new_session()
+        agent.answer("Is there a faster route?", session_id=session)
+        self.assertIs(memory.get_context(session).get("last_answer_grounded"), False)
+
+
+# --------------------------------------------------------------------------- 15. context removal
+
+class TestContextRemoval(MemoryTestCase):
+    """A key must be forgettable on demand, without disturbing the None-means-no-change rule."""
+
+    def test_remove_drops_a_key(self):
+        memory = self.make_memory()
+        memory.update_context("cs-1", selected_journey_id=JOURNEY_ID, last_intent="journey")
+        updated = memory.update_context("cs-1", remove=("selected_journey_id",))
+        self.assertNotIn("selected_journey_id", updated)
+        self.assertEqual(updated["last_intent"], "journey")
+
+    def test_remove_of_a_missing_key_is_harmless(self):
+        memory = self.make_memory()
+        memory.update_context("cs-1", last_intent="journey")
+        updated = memory.update_context("cs-1", remove=("selected_journey_id",))
+        self.assertEqual(updated, {"last_intent": "journey"})
 
 
 if __name__ == "__main__":

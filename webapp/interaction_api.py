@@ -44,9 +44,10 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel
 
-from webapp.interaction_agent import (ConversationMemory, InteractionAgent, InteractionConfig,
-                                      LiveDataSources, NotificationRuntime, NotificationStore,
-                                      SessionGuard, build_default_registry)
+from webapp.interaction_agent import (ConfirmationLedger, ConversationMemory, InteractionAgent,
+                                      InteractionConfig, LiveDataSources, NotificationRuntime,
+                                      NotificationStore, SessionGuard, build_default_registry)
+from webapp.interaction_agent.llm import JOURNEY_ID_RE
 
 LOG = logging.getLogger(__name__)
 
@@ -90,11 +91,16 @@ class InteractionServices:
         # is what confirmation-gated journey monitoring registers into; without it the monitoring
         # tool reports unavailability and every other tool still works.
         self.journey_agent = journey_agent
+        # The confirmation ledger is shared: the chat handler records user-echoed codes here and the
+        # monitoring tool reads them, so monitoring can only be authorised by the traveller -- never
+        # by the model's own arguments.
+        self.confirmations = ConfirmationLedger()
         self.sources = sources if sources is not None else LiveDataSources.from_config(
             self.config, graph_provider=graph_provider, spots_provider=spots_provider)
         self.agent = agent if agent is not None else InteractionAgent(
             config=self.config, memory=self.memory,
-            registry=build_default_registry(self.sources, journey_agent=journey_agent))
+            registry=build_default_registry(self.sources, journey_agent=journey_agent,
+                                            confirmations=self.confirmations))
         self.runtime = runtime if runtime is not None else NotificationRuntime(
             self.sources, self.store, config=self.config)
         self._started = False
@@ -171,11 +177,30 @@ def _availability_summary(reply) -> Dict[str, Any]:
     }
 
 
+def _validated_journey_id(value) -> Optional[str]:
+    """Accept a dashboard-selected journey id only when it has the expected shape.
+
+    The value is a client-supplied hint, never proof of anything: the tools it drives report
+    whether such a journey is actually being watched. A malformed value is ignored rather than
+    failing the turn, because the field is optional and a stale page must not break chat.
+    """
+    if not value:
+        return None
+    candidate = str(value).strip()
+    if JOURNEY_ID_RE.fullmatch(candidate):
+        return candidate
+    LOG.warning("ignoring malformed journey_id supplied by a client")
+    return None
+
+
 # --------------------------------------------------------------------------- request models
 
 class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
+    # The journey the traveller has selected on the dashboard, so "my journey" in the message
+    # refers to it. Additive and optional: a turn without it behaves exactly as before.
+    journey_id: Optional[str] = None
 
 
 class ReadRequest(BaseModel):
@@ -260,7 +285,12 @@ def create_interaction_router(services: Optional[InteractionServices]) -> APIRou
             session_id = svc.memory.create_session()
             issued_token = svc.guard.issue(session_id)
 
-        reply = svc.agent.answer(text, session_id=session_id)
+        journey_id = _validated_journey_id(req.journey_id)
+        # A journey-monitoring confirmation is validated HERE, from the traveller's own message: the
+        # one-time code the monitoring tool issued only becomes usable once the user echoes it back.
+        # The model can see the code but cannot confirm it, so it cannot authorise monitoring alone.
+        svc.confirmations.confirm_from_message(text)
+        reply = svc.agent.answer(text, session_id=session_id, journey_id=journey_id)
         payload = reply.as_dict()
         payload["session_token"] = issued_token
         payload["response"] = reply.text

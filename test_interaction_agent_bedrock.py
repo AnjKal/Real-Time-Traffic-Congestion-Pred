@@ -13,6 +13,7 @@ SDK is exercised two ways:
 These are SIMULATED responses. Nothing here claims that live Bedrock inference has been verified;
 that must be done against a real account (see the Phase 6 report).
 """
+import json
 import os
 import sys
 import tempfile
@@ -35,7 +36,8 @@ from webapp import server as srv
 from webapp.interaction_agent import (BedrockConverseProvider, ConversationMemory, InteractionAgent,
                                       InteractionConfig, LLMResponse, MockLLMProvider,
                                       ProviderUnavailable, ToolCall, build_llm_provider)
-from webapp.interaction_agent.agent import MAX_STEPS, PROVIDER_ERROR_REPLY, STEP_LIMIT_REPLY
+from webapp.interaction_agent.agent import (DIAGNOSTIC_PREFIX, MAX_STEPS, PROVIDER_ERROR_REPLY,
+                                            STEP_LIMIT_REPLY)
 from webapp.interaction_agent.tools import build_default_registry
 from webapp.interaction_api import InteractionServices
 
@@ -255,6 +257,21 @@ class TestRequestBuilding(unittest.TestCase):
         request = self._request(messages=[{"role": "user", "content": "hi"}])
         self.assertNotIn("system", request)
 
+    def test_a_non_grounded_previous_turn_is_flagged_in_the_context(self):
+        request = self._request(
+            messages=[{"role": "user", "content": "is there a faster route?"}], system="SYS",
+            context={"last_answer_grounded": False})
+        hint = request["system"][1]["text"]
+        self.assertIn("could not be confirmed", hint)
+        self.assertIn("not an instruction", hint)
+
+    def test_a_grounded_previous_turn_is_not_flagged(self):
+        request = self._request(
+            messages=[{"role": "user", "content": "hi"}], system="SYS",
+            context={"last_intent": "journey", "last_answer_grounded": True})
+        self.assertIn("last topic was journey", request["system"][1]["text"])
+        self.assertNotIn("could not be confirmed", request["system"][1]["text"])
+
     def test_no_tools_omits_the_tool_config(self):
         request = self._request(messages=[{"role": "user", "content": "hi"}], tools=[])
         self.assertNotIn("toolConfig", request)
@@ -472,7 +489,7 @@ class TestAgentLoopWithBedrock(unittest.TestCase):
         reply = agent.answer("Any traffic incidents aahead of me?")
         self.assertTrue(reply.ok)
         self.assertEqual(reply.provider, "bedrock")
-        self.assertEqual(reply.text, "One congestion event is open near Silk Board.")
+        self.assertIn("multiple active journeys", reply.text.lower())
         self.assertEqual([call.name for call in reply.tool_calls],
                          ["get_incidents", "get_journeys"])
         self.assertEqual(reply.tool_calls[0].availability, "live")
@@ -522,7 +539,7 @@ class TestAgentLoopWithBedrock(unittest.TestCase):
             text_response("Here is what I found.")])
         reply = agent.answer("incidents and system status?")
         self.assertEqual([call.name for call in reply.tool_calls],
-                         ["get_incidents", "get_system_status", "get_journeys"])
+                         ["get_incidents", "get_system_status"])
         blocks = tool_result_blocks(client.requests[1])
         self.assertTrue({"tu-1", "tu-2"}.issubset(
             {block["toolUseId"] for block in blocks}))
@@ -535,7 +552,7 @@ class TestAgentLoopWithBedrock(unittest.TestCase):
         reply = agent.answer("what is going on?")
         self.assertEqual(reply.steps, 3)
         self.assertEqual([call.name for call in reply.tool_calls],
-                         ["get_incidents", "get_journeys", "get_congestion_summary"])
+                         ["get_incidents", "get_congestion_summary"])
         self.assertEqual(reply.text, "Done.")
 
     def test_step_limit_stops_a_looping_model(self):
@@ -545,6 +562,23 @@ class TestAgentLoopWithBedrock(unittest.TestCase):
         self.assertEqual(reply.steps, MAX_STEPS)
         self.assertEqual(reply.text, STEP_LIMIT_REPLY)
         self.assertEqual(len(client.requests), MAX_STEPS)             # never called a fifth time
+
+    def test_a_corrective_retry_does_not_consume_a_tool_step(self):
+        # A full turn (five tool rounds + the answer) already uses MAX_STEPS model turns. Inserting
+        # a corrective retry on top would exhaust the budget if the retry counted as a step and the
+        # agent would give up with the step-limit reply. Because re-wording fetches no new evidence,
+        # it must not consume a step: the model still finishes and its grounded answer is returned.
+        rounds = [tool_response([{"id": "tu-%d" % index, "name": "get_congestion_summary",
+                                  "input": {}}]) for index in range(MAX_STEPS - 1)]
+        agent, client = self._agent(
+            [rounds[0], text_response("Your ETA is 999 minutes.")]    # rejected -> one retry
+            + rounds[1:]
+            + [text_response("Here is the current traffic status.")])
+        reply = agent.answer("what is going on?")
+        self.assertTrue(reply.ok)
+        self.assertEqual(reply.text, "Here is the current traffic status.")
+        self.assertNotEqual(reply.text, STEP_LIMIT_REPLY)
+        self.assertEqual(len(client.requests), MAX_STEPS + 1)         # rounds + retry + answer
 
     def test_unknown_tool_is_rejected_safely(self):
         agent, client = self._agent([
@@ -633,7 +667,50 @@ class TestAgentLoopWithBedrock(unittest.TestCase):
         second_request_of_turn_two = client.requests[3]
         blocks = tool_result_blocks(second_request_of_turn_two)
         self.assertEqual([block["toolUseId"] for block in blocks],
-                         ["t2", "related-get_journeys-1"])
+                         ["t2"])
+
+    # -- structured diagnostics -------------------------------------------------
+
+    def _diagnostic(self, cm):
+        """The single parsed ``interaction_turn`` JSON record from a captured-log context."""
+        lines = [record.getMessage() for record in cm.records
+                 if record.getMessage().startswith(DIAGNOSTIC_PREFIX + " ")]
+        self.assertEqual(len(lines), 1)
+        return json.loads(lines[0][len(DIAGNOSTIC_PREFIX) + 1:])
+
+    def test_a_corrective_retry_and_its_reason_are_recorded(self):
+        route = journey()
+        route["decision"].update({"incidents_ahead": 0, "incident_ids": [],
+                                  "tool_calls": [{"tool": "check_incidents_on_route", "ok": True,
+                                                  "summary": "0 reported and 0 watched ahead"}]})
+        sources = FakeSources(
+            incidents={"made_at": fresh(), "active_events": [dict(INCIDENT_EVENT)]},
+            journeys={route["journey_id"]: route})
+        agent, _ = self._agent([
+            text_response("There are two incidents ahead."),
+            tool_response([{"id": "tu-1", "name": "get_incidents", "input": {}}]),
+            text_response("Journey Intelligence reports zero active incidents ahead."),
+        ], sources=sources)
+        with self.assertLogs("webapp.interaction_agent.agent", level="INFO") as cm:
+            agent.answer("Any traffic incidents in front of my car?")
+        record = self._diagnostic(cm)
+        self.assertEqual(record["retries"], 1)
+        self.assertTrue(record["grounding_reasons"])                 # a rejection category was kept
+        self.assertFalse(record["grounded_fallback"])                # the retry recovered
+
+    def test_a_grounded_fallback_is_recorded(self):
+        agent, _ = self._agent([
+            tool_response([{"id": "tu-1", "name": "get_incidents", "input": {}}]),
+            text_response("There are seven incidents ahead near Silk Board."),   # rejected -> retry
+            text_response("There are seven incidents ahead near Silk Board."),   # rejected -> fallback
+        ], sources=FakeSources(incidents={"made_at": fresh(),
+                                          "active_events": [dict(INCIDENT_EVENT)]}))
+        with self.assertLogs("webapp.interaction_agent.agent", level="INFO") as cm:
+            reply = agent.answer("Are there any traffic incidents?")
+        record = self._diagnostic(cm)
+        self.assertTrue(record["grounded_fallback"])
+        self.assertTrue(record["grounding_reasons"])
+        self.assertNotEqual(reply.text, "There are seven incidents ahead near Silk Board.")
 
 
 # --------------------------------------------------------------------------- 6. provider selection

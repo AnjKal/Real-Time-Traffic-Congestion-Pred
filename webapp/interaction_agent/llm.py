@@ -141,7 +141,7 @@ FOLLOWUP_RULES = (
     ("alternatives", ("save", "saving", "gain", "faster", "quicker", "shorter", "avoid",
                       "alternative", "better route")),
     ("journey", ("delay", "delayed", "late", "eta", "arrival", "arrive", "progress", "how long",
-                 "remaining", "left")),
+                 "how much longer", "longer", "remaining", "left")),
     ("incidents", ("incident", "jam", "blocked", "closure", "they", "those", "them")),
     ("congestion", ("busy", "heavy", "how bad")),
     ("system", ("running", "ready")),
@@ -155,7 +155,7 @@ JOURNEY_ID_RE = re.compile(r"\b(jr-[0-9a-fA-F]{4,})\b")
 # an unrelated request that merely arrives next ("tell me a joke") must not inherit the topic.
 FOLLOWUP_CUES = ("what about", "how about", "what else", "anything else", "that", "this", "those",
                  "these", "them", "they", "there", "it", "its", "then", "instead", "more", "again",
-                 "too", "also", "else", "now")
+                 "too", "also", "else", "now", "longer")
 _CUE_RE = re.compile(r"\b(?:%s)\b" % "|".join(re.escape(cue) for cue in FOLLOWUP_CUES))
 _CONTEXTUAL_FOLLOWUP_RE = re.compile(
     r"^\s*(?:what about|how about|what else|anything else)\b", re.IGNORECASE)
@@ -165,24 +165,93 @@ def is_contextual_followup(text: str) -> bool:
     """Whether a question is phrased as a fragment that needs prior conversational context."""
     return bool(_CONTEXTUAL_FOLLOWUP_RE.search(text or ""))
 
-# A route between two named places -- "from X to Y" -- is recognised by its SHAPE, not by a keyword,
-# so "how long does it take from A to B", "what is my ETA from A to B" and "A to B" all map to the
-# same on-demand route request. The mock is not a language model, so it only handles this clear
-# two-place shape; anything vaguer is left to the model.
+# A route between two named places is recognised by its SHAPE, not by a keyword: a travel
+# relationship between two endpoints, however it is phrased. English says the same thing several
+# ways ("from A to B", "to B from A", "leave A now to reach B"), so all of them map to the same
+# on-demand route request without a phrase table. The mock is not a language model, so it only
+# handles these clear two-endpoint shapes; anything vaguer is left to the model.
+#
+# The endpoint groups stop at sentence punctuation and may be followed by the rest of the question
+# ("... , how long will it take?"), so a trailing clause never becomes part of the place name.
+_ROUTE_TAIL = (r"(?:\s*[,.?!]\s*.*"
+               r"|\s+(?:how|what|when|where|will|would|does|do|can|could|"
+               r"is|has|with|currently)\b.*"
+               r")?\s*$")
 _ROUTE_FROM_TO_RE = re.compile(
-    r"\bfrom\s+(?P<origin>[^,.?!]+?)\s+to\s+(?P<destination>[^,.?!]+?)\s*[?.!]*$", re.IGNORECASE)
+    r"\bfrom\s+(?P<origin>[^,.?!]+?)\s+to\s+(?P<destination>[^,.?!]+?)" + _ROUTE_TAIL,
+    re.IGNORECASE)
+_ROUTE_TO_FROM_RE = re.compile(
+    r"\bto\s+(?P<destination>[^,.?!]+?)\s+from\s+(?P<origin>[^,.?!]+?)" + _ROUTE_TAIL,
+    re.IGNORECASE)
+_ROUTE_LEAVE_RE = re.compile(
+    r"\b(?:leave|leaving|depart|departing|set\s+off|starting|start)\s+"
+    r"(?P<origin>[^,.?!]+?)\s+(?:now\s+|soon\s+|shortly\s+)?"
+    r"(?:to\s+(?:reach|get\s+to|head\s+(?:to|for)|go\s+to)|for)\s+"
+    r"(?P<destination>[^,.?!]+?)" + _ROUTE_TAIL, re.IGNORECASE)
+_ROUTE_PATTERNS = (_ROUTE_FROM_TO_RE, _ROUTE_TO_FROM_RE, _ROUTE_LEAVE_RE)
+
+# Travel verbs and filler that belong to the sentence, not to the place name. Stripped from a
+# captured endpoint so "go to JP Nagar" resolves as "JP Nagar"; nothing is ever added.
+_PLACE_LEAD_RE = re.compile(
+    r"^\s*(?:i\s+(?:want|need|have|would\s+like)\s+to\s+|i'?m\s+going\s+to\s+|"
+    r"go|going|get|getting|drive|driving|travel|travelling|traveling|head|heading|"
+    r"walk|walking|ride|riding|move|moving|reach|reaching|leave|leaving|to|towards|toward|for)\s+",
+    re.IGNORECASE)
+_PLACE_TRAIL_RE = re.compile(
+    r"\s+(?:now|right\s+now|today|tonight|please|thanks|thank\s+you)\s*$", re.IGNORECASE)
+
+
+def _clean_place(value: str) -> str:
+    """Trim travel verbs and filler from a captured endpoint, leaving the place name untouched."""
+    text = str(value or "").strip().strip(" .,!").strip()
+    previous = None
+    while text and text != previous:
+        previous = text
+        text = _PLACE_LEAD_RE.sub("", text).strip()
+        text = _PLACE_TRAIL_RE.sub("", text).strip()
+    return text.strip(" .,!").strip()
 
 
 def route_arguments(text: str):
-    """Return ``(origin, destination)`` for a "from X to Y" question, else ``None``."""
-    match = _ROUTE_FROM_TO_RE.search(text or "")
+    """Return ``(origin, destination)`` for an on-demand route question, else ``None``.
+
+    Equivalent phrasings ("from A to B", "to B from A", "leave A now to reach B") all express the
+    same two-endpoint request, so the shape is what is matched -- not a keyword or a phrase table.
+    """
+    value = text or ""
+    for pattern in _ROUTE_PATTERNS:
+        match = pattern.search(value)
+        if not match:
+            continue
+        origin = _clean_place(match.group("origin"))
+        destination = _clean_place(match.group("destination"))
+        if not origin or not destination or origin.lower() == destination.lower():
+            continue
+        return origin, destination
+    return None
+
+
+_LOCATION_QUERY_RE = re.compile(
+    r"\b(?:traffic|congestion|road\s+conditions?|speed)\s+"
+    r"(?:at|near|around|in|by)\s+(?P<place>[^,.?!;]+)|"
+    r"\b(?:current|observed|predicted)\s+speed\s+"
+    r"(?:at|near|around|in|by)\s+(?P<modified_place>[^,.?!;]+)|"
+    r"\b(?:at|near|around|in|by)\s+(?P<place_after>[^,.?!;]+?)\s+"
+    r"(?:traffic|congestion|road\s+conditions?|speed)\b",
+    re.IGNORECASE)
+
+
+def location_argument(text: str):
+    """Extract a place attached to a location-specific traffic question.
+
+    This only identifies the argument for the location tool; place validation and correction remain
+    with ``resolve_location`` in the route service.
+    """
+    match = _LOCATION_QUERY_RE.search(text or "")
     if not match:
         return None
-    origin = match.group("origin").strip()
-    destination = match.group("destination").strip()
-    if not origin or not destination or origin.lower() == destination.lower():
-        return None
-    return origin, destination
+    return _clean_place(match.group("place") or match.group("modified_place")
+                        or match.group("place_after"))
 
 CLARIFY = ("I can help with traffic incidents, the current congestion, your journey, alternative "
            "routes, or prediction-system status. Which one would you like to check?")
@@ -244,14 +313,16 @@ class MockLLMProvider(LLMProvider):
         route = route_arguments(text)
         results = self._current_turn_tool_results(messages)
         if results:
-            # A "from X to Y" question is answered from its route plan, whatever keywords it also
-            # contains ("how long", "eta"), so the route result is preferred over a topic match.
-            if route:
-                planned = next(
-                    (message.get("result") or {} for message in reversed(results)
-                     if message.get("name") == "plan_route"),
-                    None,
-                )
+            # A route question is answered from its route plan, whatever keywords it also contains
+            # ("how long", "eta"), so the plan result is preferred over a topic match. This also
+            # covers a clarification continuation, where the plan is the current turn's evidence
+            # even though the short reply ("Banashankari") carries no route shape of its own.
+            planned = next(
+                (message.get("result") or {} for message in reversed(results)
+                 if message.get("name") == "plan_route"),
+                None,
+            )
+            if route or planned is not None:
                 if planned is not None:
                     return LLMResponse(text=self._compose(planned))
             intent = detect_intent(text) or detect_followup(text, context)
@@ -491,12 +562,18 @@ class BedrockConverseProvider(LLMProvider):
         parts = []
         if context.get("last_intent"):
             parts.append("last topic was %s" % context["last_intent"])
+        selected = context.get("selected_journey_id")
+        if selected:
+            parts.append("the traveller has journey %s selected on the dashboard" % selected)
         journeys = context.get("journey_ids")
         if journeys:
             parts.append("journeys discussed: %s" % ", ".join(str(item) for item in journeys))
         places = context.get("places")
         if places:
             parts.append("places discussed: %s" % ", ".join(str(item) for item in places))
+        if context.get("last_answer_grounded") is False:
+            parts.append("the previous reply could not be confirmed against live data and must not "
+                         "be repeated -- re-check the relevant tool before answering")
         if not parts:
             return ""
         return ("Reference context for resolving follow-up questions (" + "; ".join(parts) + "). "

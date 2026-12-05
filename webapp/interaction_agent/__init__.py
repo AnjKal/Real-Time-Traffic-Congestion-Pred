@@ -59,7 +59,7 @@ from webapp.interaction_agent.notifications import (NOTIF_INCIDENT, NOTIF_INCIDE
                                                     journey_in_progress, process_notifications,
                                                     severity_rank)
 from webapp.interaction_agent.prompts import SYSTEM_PROMPT, build_system_prompt
-from webapp.interaction_agent.route_service import RouteService
+from webapp.interaction_agent.route_service import ConfirmationLedger, RouteService
 from webapp.interaction_agent.runtime import NotificationRuntime, build_notification_runtime
 from webapp.interaction_agent.security import SessionGuard, build_session_guard, hash_token, new_token
 from webapp.interaction_agent.tools import LiveDataSources, ToolRegistry, build_default_registry
@@ -69,7 +69,7 @@ __all__ = [
     "ConfigError", "InteractionConfig",
     "BedrockConverseProvider", "LLMProvider", "LLMResponse", "MockLLMProvider",
     "ProviderUnavailable", "ToolCall", "build_llm_provider", "detect_followup", "detect_intent",
-    "route_arguments", "geo", "RouteService",
+    "route_arguments", "geo", "RouteService", "ConfirmationLedger",
     "ConversationMemory", "build_memory",
     "NOTIF_INCIDENT", "NOTIF_INCIDENT_RESOLVED", "NOTIF_JOURNEY_DELAY", "NOTIF_ROUTE_ALTERNATIVE",
     "NOTIF_JOURNEY_COMPLETED", "NOTIFICATION_TYPES", "Notification", "NotificationStore",

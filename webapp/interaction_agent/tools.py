@@ -414,6 +414,33 @@ def get_journey(sources, journey_id):
                    [_journey_line(summary)], {"journey": summary})
 
 
+def _alternative_state(journey_state, decision, alternative):
+    """Structured view of the journey agent's alternative-route evaluation.
+
+    ``recommended``     a usable alternative is published with this decision
+    ``none``            the search ran (or was deliberately skipped) and nothing qualified
+    ``unavailable``     the search ran but failed, so alternatives could not be evaluated
+    ``not_checked``     this decision carries no alternative evaluation
+    ``not_applicable``  the journey is not active
+
+    The distinction matters because "no faster route was found" and "we could not look" are
+    different answers, and only this structured field tells them apart without re-reading the trace.
+    """
+    if isinstance(alternative, dict):
+        return "recommended"
+    if journey_state != "active":
+        return "not_applicable"
+    trace = decision.get("tool_calls")
+    calls = ([call for call in trace
+              if isinstance(call, dict) and call.get("tool") == "find_alternatives"]
+             if isinstance(trace, list) else [])
+    if not calls:
+        return "not_checked"
+    if any(not call.get("skipped") and not call.get("ok", True) for call in calls):
+        return "unavailable"
+    return "none"
+
+
 def _journey_summary(journey, stale_after_min):
     decision = journey.get("decision") or {}
     updated_at = decision.get("updated_at") or journey.get("updated_at")
@@ -478,6 +505,10 @@ def _journey_summary(journey, stale_after_min):
     return {
         "journey_id": journey.get("journey_id"),
         "label": journey.get("label"),
+        "origin": journey.get("origin") or journey.get("origin_name"),
+        "destination": journey.get("destination") or journey.get("destination_name"),
+        "origin_coordinates": journey.get("src"),
+        "destination_coordinates": journey.get("dst"),
         "status": journey.get("status"),
         "journey_state": journey_state,
         "total_length_km": journey.get("total_length_km"),
@@ -499,6 +530,7 @@ def _journey_summary(journey, stale_after_min):
         "evidence": list(decision.get("evidence") or []),
         "evaluation": trace,
         "alternative": alternative,
+        "alternative_state": _alternative_state(journey_state, decision, alternative),
         "has_alternative": bool(alternative),
         "route_incident_state": route_incident_state,
         "incidents_ahead": route_incidents_ahead,
@@ -585,6 +617,7 @@ def get_route_recommendations(sources):
             "route_incident_summary": summary["route_incident_summary"],
             "rationale": summary["rationale"], "evidence": summary["evidence"],
             "evaluation": summary["evaluation"], "alternative": summary["alternative"],
+            "alternative_state": summary["alternative_state"],
             "updated_at": summary["updated_at"],
         })
         if summary["stale"]:
@@ -775,12 +808,12 @@ def suggest_departure(service, origin, destination):
     return _service_result("suggest_departure", service.suggest_departure(origin, destination))
 
 
-def start_journey_monitoring(service, origin, destination, confirmed=False, horizon_min=None,
+def start_journey_monitoring(service, origin, destination, confirmation_token=None, horizon_min=None,
                              label=None, rank=1):
     return _service_result("start_journey_monitoring",
                            service.start_monitoring(origin, destination, horizon_min=horizon_min,
-                                                    confirmed=bool(confirmed), label=label,
-                                                    rank=rank))
+                                                    confirmation_token=confirmation_token,
+                                                    label=label, rank=rank))
 
 
 # --------------------------------------------------------------------------- registry
@@ -828,18 +861,22 @@ class ToolRegistry:
                            error=str(exc))
 
 
-def build_default_registry(data_sources=None, route_service=None, journey_agent=None):
+def build_default_registry(data_sources=None, route_service=None, journey_agent=None,
+                           confirmations=None):
     """The read-only tools the interaction agent may use.
 
     ``data_sources`` is the published-data read layer. ``route_service`` -- or, when omitted, a
     :class:`RouteService` built over ``data_sources`` -- supplies the on-demand route, ETA,
     forecast and place tools. ``journey_agent`` is optional and used only to start monitoring after
-    a confirmed request; every other tool works without it.
+    the traveller has confirmed; every other tool works without it. ``confirmations`` is the shared
+    :class:`ConfirmationLedger` the monitoring tool consults, so a user message recorded by the API
+    is what authorises monitoring.
     """
     sources = data_sources or LiveDataSources.from_config()
     if route_service is None:
         from webapp.interaction_agent.route_service import RouteService
-        route_service = RouteService.from_sources(sources, journey_agent=journey_agent)
+        route_service = RouteService.from_sources(sources, journey_agent=journey_agent,
+                                                  confirmations=confirmations)
     registry = ToolRegistry()
     registry.register(
         "get_system_status",
@@ -849,29 +886,35 @@ def build_default_registry(data_sources=None, route_service=None, journey_agent=
     registry.register(
         "get_incidents",
         "Current city-wide congestion incidents (active, watch, recovering) from the incident "
-        "monitoring agent. This source does not establish whether an event affects a particular "
-        "journey or route. For route-specific incidents, also use get_journeys or get_journey and "
-        "match event IDs only against the Journey Intelligence incident_ids.",
+        "monitoring agent. Use this for city-wide incident counts, lists or locations. This source "
+        "does not establish whether an event affects a particular journey or route. For "
+        "'incidents on my route / ahead of me', also call get_journeys or get_journey (or a fresh "
+        "plan_route) and match event IDs only against that route's incident_ids.",
         NO_ARGS_SCHEMA, lambda: get_incidents(sources))
     registry.register(
         "get_congestion_summary",
-        "Area-level congestion, observed speeds and coverage from the feature aggregator. This "
-        "does not establish conditions on a particular route. Distinguishes observed TomTom "
-        "readings from DCRNN forecasts.",
+        "City-wide or area-level congestion, observed speeds and coverage from the feature "
+        "aggregator. Use this for an overall 'how busy is the city' view; use get_location_traffic "
+        "for one named place and get_traffic_forecast for a future time. This does not establish "
+        "conditions on a particular route. Distinguishes observed TomTom readings from DCRNN "
+        "forecasts.",
         NO_ARGS_SCHEMA, lambda: get_congestion_summary(sources))
     registry.register(
         "get_journeys",
         "Every journey currently being watched by the journey intelligence agent, with its latest "
         "decision, freshness, route incident count/IDs, total and remaining ETA, ETA delta, "
-        "producer rationale, and recorded current-route/alternative evaluation summaries. Use for "
-        "journey progress, whether a traveller is late, ETA, or why a route is being held; do not "
-        "aggregate across multiple active journeys unless explicitly asked.",
+        "producer rationale, and the recorded alternative-route evaluation (alternative_state: "
+        "recommended / none / unavailable / not_checked). Use for 'my journey' when no journey is "
+        "selected, journey progress, whether a traveller is late, ETA, or why a route is held; do "
+        "not aggregate across multiple active journeys unless explicitly asked.",
         NO_ARGS_SCHEMA, lambda: get_journeys(sources))
     registry.register(
         "get_journey",
         "The latest decision for one journey, by journey id (e.g. jr-ff466f71c8), including route "
         "incident evidence when a fresh active-route check exists, distinct ETA fields, producer "
-        "rationale, and recorded route-evaluation summaries.",
+        "rationale, and the recorded alternative-route evaluation (alternative_state: recommended "
+        "/ none / unavailable / not_checked). Use it when the traveller's selected journey or a "
+        "specific journey id is the subject.",
         {"type": "object",
          "properties": {"journey_id": {"type": "string",
                                        "description": "The journey id the page generated."}},
@@ -879,11 +922,12 @@ def build_default_registry(data_sources=None, route_service=None, journey_agent=
         lambda journey_id: get_journey(sources, journey_id))
     registry.register(
         "get_route_recommendations",
-        "Alternative routes the journey agent is currently recommending with actual alternative "
-        "data, plus each journey's current action, rationale, ETA comparison, recorded evaluation "
-        "summary, and switches already taken. Use for route recommendations and questions about "
-        "why the journey agent is holding or recommending a route. A hold/no-switch decision does "
-        "not mean the current route is the fastest.",
+        "Alternative routes the journey agent is currently recommending for a MONITORED journey, "
+        "with actual alternative data, each journey's action, rationale, ETA comparison and "
+        "alternative_state. Use it for whether a monitored journey is being rerouted or why the "
+        "journey agent is holding. For a fresh route between two places the traveller names (not a "
+        "monitored journey), use plan_route instead. A hold/no-switch decision does not mean the "
+        "current route is the fastest.",
         NO_ARGS_SCHEMA, lambda: get_route_recommendations(sources))
     registry.register(
         "resolve_location",
@@ -953,19 +997,22 @@ def build_default_registry(data_sources=None, route_service=None, journey_agent=
     registry.register(
         "start_journey_monitoring",
         "Start watching a route so the journey intelligence agent tracks it and can send proactive "
-        "alerts. This MODIFIES state: call it first with confirmed=false to present the plan and ask "
-        "the user to confirm; call it again with confirmed=true only after the user has clearly "
-        "agreed. A route estimate must never start monitoring on its own.",
+        "alerts. This MODIFIES state and MUST be user-confirmed: call it first to present the plan; "
+        "the result carries a one-time confirmation code. The traveller must reply with that code, "
+        "and only then may you call this tool again passing that code as confirmation_token. You "
+        "cannot confirm on the traveller's behalf -- without the code the tool will not start "
+        "monitoring. A route estimate must never start monitoring on its own.",
         {"type": "object",
          "properties": {
              "origin": {"type": "string"}, "destination": {"type": "string"},
-             "confirmed": {"type": "boolean",
-                           "description": "true ONLY after the user has explicitly agreed."},
+             "confirmation_token": {"type": "string",
+                                    "description": "The one-time code the traveller replied with; "
+                                                   "omit on the first, planning call."},
              "horizon_min": {"type": "integer"}, "label": {"type": "string"},
              "rank": {"type": "integer",
                       "description": "Which ranked route to watch (1 = fastest)."}},
          "required": ["origin", "destination"]},
-        lambda origin, destination, confirmed=False, horizon_min=None, label=None, rank=1:
-            start_journey_monitoring(route_service, origin, destination, confirmed, horizon_min,
-                                     label, rank))
+        lambda origin, destination, confirmation_token=None, horizon_min=None, label=None, rank=1:
+            start_journey_monitoring(route_service, origin, destination, confirmation_token,
+                                     horizon_min, label, rank))
     return registry

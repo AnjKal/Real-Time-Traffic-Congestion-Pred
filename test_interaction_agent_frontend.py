@@ -149,6 +149,64 @@ class TestChatContract(ApiTestCase):
         self.assertTrue(body["ok"])                                 # offline-safe answer, no 500
         self.assertEqual(body["data"]["sources"].get("get_incidents"), "unavailable")
 
+    def test_chat_carries_the_dashboard_selected_journey_id(self):
+        # The page keeps the dashboard selection in localStorage and puts it on EVERY chat request
+        # (index.html: ``if (journey && journey.id) body.journey_id = journey.id;``). Two journeys
+        # are active here, so the selection -- not "the first journey" -- must decide which one
+        # "my journey" means. This is the frontend->backend contract for the selection.
+        client = self.make_client()
+        session_id, token = self.new_session(client)
+        seen = []
+        for selected in (OTHER_JOURNEY_ID, JOURNEY_ID):
+            body = client.post("/api/chat",
+                               json={"message": "What is the status of my journey?",
+                                     "session_id": session_id, "journey_id": selected},
+                               headers=self.auth(token)).json()
+            self.assertTrue(body["ok"], body)
+            journey_calls = [call for call in body["tools_used"] if call["name"] == "get_journey"]
+            self.assertTrue(journey_calls, body)
+            self.assertEqual(journey_calls[0]["arguments"].get("journey_id"), selected)
+            seen.append(journey_calls[0]["arguments"].get("journey_id"))
+        # Both selections were honoured, and they are different journeys -- not a single fixed one.
+        self.assertEqual(seen, [OTHER_JOURNEY_ID, JOURNEY_ID])
+
+    def test_explicit_journey_in_the_message_beats_the_selection(self):
+        # A journey named in the message always takes priority over the dashboard selection, exactly
+        # as the agent documents. The selection is a hint about "my journey", never an override.
+        client = self.make_client()
+        session_id, token = self.new_session(client)
+        body = client.post("/api/chat",
+                           json={"message": "How is journey %s doing?" % JOURNEY_ID,
+                                 "session_id": session_id, "journey_id": OTHER_JOURNEY_ID},
+                           headers=self.auth(token)).json()
+        journey_calls = [call for call in body["tools_used"] if call["name"] == "get_journey"]
+        self.assertTrue(journey_calls, body)
+        self.assertEqual(journey_calls[0]["arguments"].get("journey_id"), JOURNEY_ID)
+
+    def test_multiple_journeys_with_no_selection_are_listed_not_guessed(self):
+        # With two active journeys and no dashboard selection, "my journey" is ambiguous: the agent
+        # lists the journeys instead of silently picking one of them.
+        client = self.make_client()
+        session_id, token = self.new_session(client)
+        body = client.post("/api/chat",
+                           json={"message": "What is the status of my journey?",
+                                 "session_id": session_id},
+                           headers=self.auth(token)).json()
+        names = [call["name"] for call in body["tools_used"]]
+        self.assertIn("get_journeys", names)
+        self.assertNotIn("get_journey", names)
+
+    def test_a_malformed_journey_id_is_ignored_not_fatal(self):
+        # A stale page could carry a junk selection; it must be dropped, never break the turn.
+        client = self.make_client()
+        session_id, token = self.new_session(client)
+        response = client.post("/api/chat",
+                               json={"message": "What is the status of my journey?",
+                                     "session_id": session_id, "journey_id": "not-a-journey-id"},
+                               headers=self.auth(token))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["ok"])
+
 
 # --------------------------------------------------------------------------- 2. notifications
 

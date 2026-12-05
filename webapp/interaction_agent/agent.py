@@ -28,8 +28,10 @@ There is still no proactive notification -- that is a later phase.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -37,18 +39,27 @@ from webapp.interaction_agent.config import InteractionConfig
 from webapp.interaction_agent.llm import (BedrockConverseProvider, INTENT_TOOL, JOURNEY_ID_RE,
                                           TOOL_INTENT, ToolCall, build_llm_provider,
                                           detect_followup, detect_intent,
-                                          is_contextual_followup, route_arguments)
+                                          is_contextual_followup, location_argument,
+                                          route_arguments)
 from webapp.interaction_agent.memory import ConversationMemory
 from webapp.interaction_agent.prompts import build_system_prompt
 from webapp.interaction_agent.tools import build_default_registry
 
 LOG = logging.getLogger(__name__)
 
+# Every turn emits exactly one structured diagnostic line under this prefix, so a failure can be
+# reconstructed from the logs without the message, the answer or any credential being recorded.
+DIAGNOSTIC_PREFIX = "interaction_turn"
+
 # A grounded turn needs at most: understand -> call one or more tools -> answer. A multi-part
 # question can need several rounds (for example resolve places, plan a route, then check the
 # forecast and route incidents), so the ceiling is six -- still small enough that a broken
 # provider cannot loop forever.
 MAX_STEPS = 6
+
+# A corrective retry is bounded separately. Any tool-call round it requests still consumes the
+# normal MAX_STEPS budget, so retrieval cannot create an unbounded retry loop.
+GROUNDING_RETRY_LIMIT = 1
 
 EMPTY_QUESTION_REPLY = "Please ask me something about traffic, your journey or the prediction system."
 
@@ -66,8 +77,26 @@ GROUNDING_RETRY_INSTRUCTION = (
     "without making the unsupported claim."
 )
 
-_THINKING_BLOCK_RE = re.compile(r"<thinking\b[^>]*>.*?(?:</thinking\s*>|$)", re.IGNORECASE | re.DOTALL)
-_THINKING_CLOSE_RE = re.compile(r"</thinking\s*>", re.IGNORECASE)
+# Nova Lite sometimes emits a private reasoning block before the answer, and sometimes wraps the
+# answer in a <response> block. A reasoning block is dropped WITH its contents (it is the model's
+# scratchpad); an answer-wrapper or stray control tag is removed but its CONTENTS are kept, because
+# the answer lives inside them.
+_REASONING_BLOCK_RE = re.compile(
+    r"<(?P<tag>thinking|reasoning|scratchpad|analysis)\b[^>]*>.*?(?:</(?P=tag)\s*>|$)",
+    re.IGNORECASE | re.DOTALL)
+_CONTROL_TAG_RE = re.compile(
+    r"</?(?:thinking|reasoning|scratchpad|analysis|response|answer|final|channel)\b[^>]*>",
+    re.IGNORECASE)
+# The generic, content-free fallback lines. When more than one result could answer, a specific line
+# is preferred so the traveller does not lose a real answer to a generic notice.
+_GENERIC_FALLBACK_LINES = frozenset({
+    "I couldn't retrieve that information right now.",
+    "That source is stale, so I can't confirm current conditions.",
+    "The latest journey decision is stale, so I can't confirm current journey details.",
+    "That data has not been published yet.",
+    "That journey isn't present in the current snapshot.",
+    NO_ANSWER_REPLY,
+})
 _NUMBER_RE = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?%?(?![\w.])")
 _NUMBER_WORDS = {
     "zero": 0.0, "one": 1.0, "two": 2.0, "three": 3.0, "four": 4.0, "five": 5.0,
@@ -121,11 +150,164 @@ _ROUTE_SOURCE_TOOLS = (
 )
 _SOURCE_TOOLS = set(INTENT_TOOL.values()) | {"get_journey"} | set(_ROUTE_SOURCE_TOOLS)
 
+# Each numeric fact a tool reports belongs to a unit and a scope, and the metric name IS that
+# unit+scope pair: ``remaining_eta`` is journey minutes still to run, ``observed_speed`` is a TomTom
+# measurement while ``forecast_speed`` is a DCRNN prediction, ``route_incident_count`` counts events
+# on the traveller's route while ``city_incident_count`` counts them city-wide. Keeping the unit and
+# scope with the value is what lets grounding tell "about 26 minutes" from "about 26 km/h" and a
+# route count from a city-wide one.
+_METRIC_UNIT = {
+    "delay": "min", "eta": "min", "remaining_eta": "min", "saving": "min",
+    "horizon": "min", "distance": "km", "speed": "km/h", "observed_speed": "km/h",
+    "forecast_speed": "km/h", "free_flow_speed": "km/h", "progress": "pct",
+    "journey_count": "count", "switch_count": "count", "city_incident_count": "count",
+    "active_incident_count": "count", "route_incident_count": "count",
+}
+_METRIC_SCOPE = {
+    "delay": "journey", "eta": "journey", "remaining_eta": "journey", "saving": "route",
+    "horizon": "forecast", "distance": "route", "speed": "place", "observed_speed": "observed",
+    "forecast_speed": "forecast", "free_flow_speed": "free_flow", "progress": "coverage",
+    "journey_count": "city", "switch_count": "journey", "city_incident_count": "city",
+    "active_incident_count": "city", "route_incident_count": "route",
+}
+# A content-free, meta reply to a real question -- an offer of help or a bare acknowledgement rather
+# than an answer. Detecting these is the relevance half of grounding: a reply can be factually
+# blameless (it claims nothing) and still fail to address what was asked.
+_NON_ANSWER_RE = re.compile(
+    r"^\s*(?:sure|okay|ok|hello|hi|hey|greetings|thanks|thank\s+you)\b[\s!.,]*$|"
+    r"\b(?:how\s+can\s+i\s+help|how\s+may\s+i\s+help|i(?:'m| am)\s+here\s+to\s+help|"
+    r"i\s+can\s+help\s+you\s+with|what\s+would\s+you\s+like(?:\s+to\s+(?:know|ask))?|"
+    r"feel\s+free\s+to\s+ask|let\s+me\s+know\s+(?:if|what|how)|"
+    r"is\s+there\s+anything\s+else|happy\s+to\s+help)\b",
+    re.IGNORECASE)
+# A limitation statement ("I can't confirm the ETA right now") is a legitimate, relevant answer to a
+# live question even though it names no subject, so it is never treated as off-topic.
+_HEDGE_RE = re.compile(
+    r"\b(?:can(?:'|no)?t|cannot|unable|don(?:'|no)?t\s+have|do\s+not\s+have|"
+    r"no\s+(?:verified|available|current|data|confirmed)|"
+    r"not\s+(?:available|verified|sure|able|known|confirmed)|would\s+need|"
+    r"may\s+be\s+out\s+of\s+date|not\s+published|isn(?:'|o)?t\s+available)\b",
+    re.IGNORECASE)
+# An answer that is ABOUT journeys rather than about the route that was asked for: "you have no
+# active journeys", "your journey is being watched". Factually fine, but off-topic when the
+# traveller asked for the travel time between two places.
+_JOURNEY_SCOPE_ANSWER_RE = re.compile(
+    r"\b(?:no|none|any|there\s+(?:are|is)|you\s+(?:have|are\s+watching))\b[^.!?]{0,32}\bjourneys?\b|"
+    r"\bjourneys?\b[^.!?]{0,32}\b(?:active|being\s+(?:watch|monitor|track)|watched|completed)\b",
+    re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class GroundingFact:
+    """One numeric fact a tool reported, with the unit and scope the number belongs to.
+
+    ``fresh`` records whether the snapshot the fact came from was current, so a stale figure can be
+    told from a live one without re-reading the source.
+    """
+
+    metric: str
+    value: float
+    unit: str
+    scope: str
+    source: str = ""
+    fresh: bool = True
+    journey_id: Optional[str] = None
+
+
+def _numbers_match(value, supported):
+    """True when ``value`` is the same figure as ``supported`` up to a rounding paraphrase.
+
+    A traveller-facing answer legitimately rounds -- "25.7 minutes" said as "about 26 minutes", or a
+    percentage given to the nearest whole number. Treating such a rounding as an unsupported value
+    was the largest source of false rejects in the audit, so a whole-unit (0.5) plus a small
+    relative tolerance is allowed; a materially different number is still rejected.
+    """
+    if abs(value - supported) < 0.000001:
+        return True
+    tolerance = max(0.5, abs(supported) * 0.01)
+    return abs(value - supported) <= tolerance + 1e-9
+
+
+def _looks_like_a_question(text):
+    """True when the message is a real ask, not a greeting or a one-word aside."""
+    if _NON_ANSWER_RE.search(text or ""):
+        return False
+    return len(re.findall(r"[a-z0-9']+", (text or "").lower())) >= 3
+
+
+def _is_generic_non_answer(text, results, question):
+    """True when the reply is a meta/greeting non-answer to a real live-data question.
+
+    Relevance, not accuracy: the reply may claim nothing false yet still dodge the question. It is
+    only flagged when the turn actually fetched live evidence, the traveller asked a real question,
+    the reply offers generic help rather than an answer, and it neither makes a live claim nor
+    states a data limitation (which is itself a relevant, honest reply).
+    """
+    if not results or not _looks_like_a_question(question):
+        return False
+    if not _NON_ANSWER_RE.search(text or "") or _HEDGE_RE.search(text or ""):
+        return False
+    return not _contains_specific_live_claim(text)
+
 
 def strip_thinking_tags(text: str) -> str:
-    """Remove Nova reasoning blocks, including an opening tag with no closing tag."""
-    cleaned = _THINKING_BLOCK_RE.sub("", str(text or ""))
-    return _THINKING_CLOSE_RE.sub("", cleaned).strip()
+    """Remove Nova reasoning blocks and answer-wrapper / control tags.
+
+    Reasoning blocks (``<thinking>`` and similar, closed or not) are dropped together with their
+    contents. Answer-wrapper and stray control tags (``<response>`` and similar) are removed but
+    their contents are KEPT, because the answer is inside them.
+    """
+    cleaned = _REASONING_BLOCK_RE.sub("", str(text or ""))
+    cleaned = _CONTROL_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+# A tool result carries some fields only as internal bookkeeping: the raw junction-id list a route
+# passes, its raw geometry, and the resolved endpoint coordinates. A natural-language answer never
+# cites an id list or a latitude, and grounding is validated against the untrimmed result anyway,
+# so the copy handed to the model drops them. Every human-readable figure -- ETAs, distances,
+# counts, incidents, rationale -- is kept, so no answer the traveller can receive loses evidence.
+_PROMPT_DROP_KEYS = frozenset({
+    "junction_ids", "geometry", "spine", "segments",
+    "origin_coordinates", "destination_coordinates",
+})
+_PROMPT_DROP_WHEN_NUMBER = frozenset({"lat", "lon"})
+
+
+def _compact_for_prompt(value):
+    """A lean copy of a tool result for the provider, without internal ids or raw coordinates.
+
+    This trims the prompt (the same result is re-sent on every model round) without removing any
+    figure an answer or the grounding check can use: the full result is still held in ``results``.
+    """
+    if isinstance(value, dict):
+        compact = {}
+        for key, item in value.items():
+            if key in _PROMPT_DROP_KEYS:
+                continue
+            if key in _PROMPT_DROP_WHEN_NUMBER and isinstance(item, (int, float)) \
+                    and not isinstance(item, bool):
+                continue
+            compact[key] = _compact_for_prompt(item)
+        return compact
+    if isinstance(value, list):
+        return [_compact_for_prompt(item) for item in value]
+    return value
+
+
+def _selected_journey_id(context):
+    """The journey the traveller has selected on the dashboard this turn, if any."""
+    value = (context or {}).get("selected_journey_id")
+    return str(value) if value else None
+
+
+def _explicit_route_or_journey(question):
+    """True when the message names its own origin/destination or journey id.
+
+    An explicit route or journey in the message always takes priority over the dashboard-selected
+    journey, so the selection is not injected as evidence when the traveller has named their own.
+    """
+    return bool(route_arguments(question) or JOURNEY_ID_RE.search(question or ""))
 
 
 def _required_tool_call(question, context):
@@ -137,11 +319,20 @@ def _required_tool_call(question, context):
     match = JOURNEY_ID_RE.search(question or "")
     if match:
         return "get_journey", {"journey_id": match.group(1)}
+    place = location_argument(question)
+    if place and detect_intent(question) == "congestion":
+        return "get_location_traffic", {"place": place}
+    selected = _selected_journey_id(context)
     followup_intent = detect_followup(question, context)
     direct_intent = detect_intent(question)
+    if direct_intent is None and _FUTURE_OR_PAST_REFERENCE_RE.search(question or ""):
+        return None
     if direct_intent and direct_intent != "journey":
         return INTENT_TOOL[direct_intent], {}
     if direct_intent == "journey" and not is_contextual_followup(question):
+        # The dashboard selection defines which journey "my journey" means this turn.
+        if selected:
+            return "get_journey", {"journey_id": selected}
         return "get_journeys", {}
 
     intent = followup_intent or direct_intent
@@ -149,6 +340,8 @@ def _required_tool_call(question, context):
     mentions_journey = bool(re.search(r"\b(?:journey|trip|route)\b", question,
                                       re.IGNORECASE))
     if intent == "journey":
+        if selected:
+            return "get_journey", {"journey_id": selected}
         if len(journey_ids) == 1:
             return "get_journey", {"journey_id": journey_ids[0]}
         if journey_ids or mentions_journey:
@@ -159,28 +352,263 @@ def _required_tool_call(question, context):
 
 
 def _required_tool_calls(question, context):
-    """Fetch complementary evidence for incident questions before the model answers."""
+    """Fetch only complementary evidence needed to answer route-specific incident questions."""
     required = _required_tool_call(question, context)
     if not required:
         return []
     calls = [required]
-    if required[0] == "get_incidents":
-        calls.append(("get_journeys", {}))
+    if required[0] == "get_incidents" and _route_specific_incident_question(question):
+        selected = _selected_journey_id(context)
+        calls.append(("get_journey", {"journey_id": selected}) if selected
+                     else ("get_journeys", {}))
     return calls
 
 
-def _tool_fallback(results, preferred_tools=None):
-    """Return a concise fallback from the tool(s) selected for this question."""
+_ROUTE_SPECIFIC_INCIDENT_RE = re.compile(
+    r"\b(?:a+h+ead|in\s+front|on\s+(?:my|the)\s+(?:route|journey|way)|"
+    r"along\s+(?:my|the)\s+(?:route|journey|way)|"
+    r"(?:my|the)\s+(?:route|journey)|in\s+front\s+of\s+me)\b",
+    re.IGNORECASE)
+
+
+def _route_specific_incident_question(question):
+    return bool(_ROUTE_SPECIFIC_INCIDENT_RE.search(question or ""))
+
+
+def _selected_journey_seed(question, context):
+    """Refresh the selected journey only for a monitored-journey question or follow-up."""
+    selected = _selected_journey_id(context)
+    if not selected or route_arguments(question) or location_argument(question):
+        return None
+    if detect_intent(question) == "journey":
+        return "get_journey", {"journey_id": selected}
+    if detect_intent(question) is None and _FUTURE_OR_PAST_REFERENCE_RE.search(question or ""):
+        return None
+    if detect_followup(question, context) == "journey":
+        return "get_journey", {"journey_id": selected}
+    if detect_intent(question) is None and re.search(
+            r"\b(?:it|that|this)\b", question or "", re.IGNORECASE):
+        return "get_journey", {"journey_id": selected}
+    return None
+
+
+_FUTURE_OR_PAST_REFERENCE_RE = re.compile(
+    r"\b(?:tomorrow|yesterday|tonight|next\s+(?:day|week|month)|later)\b",
+    re.IGNORECASE)
+
+
+def _provider_context(question, context):
+    """Keep useful memory, but do not expose journey context on an unrelated explicit topic."""
+    if not context:
+        return None
+    result = dict(context)
+    if route_arguments(question) or location_argument(question):
+        for key in ("selected_journey_id", "journey_ids", "places", "last_intent"):
+            result.pop(key, None)
+    elif detect_intent(question) not in (None, "journey"):
+        keys = ["selected_journey_id", "journey_ids", "last_intent"]
+        if detect_intent(question) != "alternatives":
+            keys.append("places")
+        for key in keys:
+            result.pop(key, None)
+    elif detect_intent(question) == "journey":
+        result.pop("places", None)
+    elif _FUTURE_OR_PAST_REFERENCE_RE.search(question or ""):
+        for key in ("selected_journey_id", "journey_ids"):
+            result.pop(key, None)
+    return result or None
+
+
+def _journey_still_carried(journey_id, results):
+    """Whether a selected journey id is still worth keeping in session context.
+
+    A journey the traveller selected stays selected across follow-ups, but once the fresh evidence
+    shows it has completed, expired or no longer exists, carrying it forward would let a later turn
+    treat a finished journey as a live one. Only results that actually looked the journey up are
+    considered; a turn that never checked it leaves the selection untouched.
+    """
+    for result in results or []:
+        data = result.get("data") or {}
+        journey = data.get("journey")
+        if isinstance(journey, dict) and journey.get("journey_id") == journey_id:
+            return journey.get("journey_state") not in ("completed", "expired")
+        if (result.get("tool") == "get_journey"
+                and data.get("requested_journey_id") == journey_id
+                and result.get("availability") == "missing"):
+            return False
+        for item in data.get("journeys") or []:
+            if isinstance(item, dict) and item.get("journey_id") == journey_id:
+                return item.get("journey_state") not in ("completed", "expired")
+    return True
+
+
+def _selection_to_carry(requested_selection, results):
+    """The selected journey id to persist for next turn, or None to forget it.
+
+    A journey that has finished, expired or vanished is dropped so a follow-up cannot mistake it for
+    an active one; a journey the turn never looked up is kept unchanged.
+    """
+    if not requested_selection:
+        return None
+    return requested_selection if _journey_still_carried(requested_selection, results) else None
+
+
+# -- pending route enquiries -------------------------------------------------
+# A route enquiry can name a place the gazetteer does not know ("BMS College"), so the planner asks
+# for a landmark and the traveller answers with one ("Banashankari"). The enquiry is kept in session
+# context -- origin, destination and which endpoint is still unresolved -- so the answer CONTINUES
+# the original route instead of being mistaken for a new topic, and so the dashboard's selected
+# journey is never substituted for the route the traveller actually asked about.
+
+_ENDPOINT_LEAD_RE = re.compile(
+    r"^\s*(?:it'?s|its|near|at|in|around|use|try|the|maybe|about|perhaps|probably|"
+    r"i\s+mean|that'?s|thats|i\s+think|call\s+it|make\s+it)\s+", re.IGNORECASE)
+
+
+def _endpoint_answer(text):
+    """The place reference a clarification reply supplies, or None when it is not one.
+
+    A clarification answer is short and carries no topic keyword of its own; longer text, or text
+    with a topic, is a new question rather than the missing endpoint.
+    """
+    value = str(text or "").strip()
+    if not value:
+        return None
+    value = _ENDPOINT_LEAD_RE.sub("", value).strip()
+    words = [word for word in re.split(r"\s+", value.strip(" .,!?")) if word]
+    if not words or len(words) > 6:
+        return None
+    return " ".join(words).strip(" .,!?")
+
+
+def _clarification_call(question, context, registry):
+    """The ``plan_route`` call that continues a pending route enquiry, or ``None``.
+
+    Used only when the previous turn left a route enquiry unresolved AND the current message reads
+    as the missing endpoint: it resolves to a known place and is not itself a new route or a new
+    topic. The resolved place replaces the unresolved endpoint; the other endpoint is reused as-is,
+    so no coordinate or estimate is ever invented.
+    """
+    pending = (context or {}).get("pending_route")
+    if not isinstance(pending, dict):
+        return None
+    origin = str(pending.get("origin") or "").strip()
+    destination = str(pending.get("destination") or "").strip()
+    unresolved = pending.get("unresolved")
+    if not origin or not destination or unresolved not in ("origin", "destination"):
+        return None
+    if route_arguments(question) or detect_intent(question):
+        return None
+    answer = _endpoint_answer(question)
+    if not answer:
+        return None
+    if registry is not None:
+        resolved = registry.call("resolve_location", {"query": answer})
+        if resolved.get("availability") != "live":
+            return None
+    if unresolved == "origin":
+        origin = answer
+    else:
+        destination = answer
+    return "plan_route", {"origin": origin, "destination": destination}
+
+
+def _pending_route_update(question, invocations, results):
+    """How the pending route enquiry changes after a turn.
+
+    Returns ``("set", dict)`` to remember an unresolved enquiry, ``("clear", None)`` to forget a
+    resolved one (or one the traveller moved on from), or ``("keep", None)`` to leave it unchanged.
+    """
+    plan_invocations = [inv for inv in invocations if inv.name == "plan_route"]
+    plans = [result for result in results if result.get("tool") == "plan_route"]
+    if not plans:
+        # A fresh topic means the traveller moved on; anything else leaves the enquiry pending.
+        if detect_intent(question) and not route_arguments(question):
+            return "clear", None
+        return "keep", None
+    last = plans[-1]
+    if not last.get("ok", True):
+        return "keep", None
+    data = last.get("data") or {}
+    if not data.get("unresolved"):
+        return "clear", None                       # the route resolved (traffic-aware or free-flow)
+    unresolved = data.get("unresolved")
+    if unresolved not in ("origin", "destination"):
+        return "keep", None
+    arguments = plan_invocations[-1].arguments if plan_invocations else {}
+    origin = str(arguments.get("origin") or "").strip()
+    destination = str(arguments.get("destination") or "").strip()
+    if not origin or not destination:
+        return "keep", None
+    return "set", {"origin": origin, "destination": destination, "unresolved": unresolved}
+
+
+def _tool_fallback(results, preferred_tools=None, question=None):
+    """Return one concise fallback drawn from the tool that best fits this question.
+
+    It speaks with a single voice: it uses the result of the tool the question was about and returns
+    just that one line. It never concatenates several unrelated tool summaries and never repeats the
+    same line. When the fitting tool only has a generic notice but another selected tool has a
+    specific answer, the specific answer is used instead.
+    """
     preferred_tools = list(dict.fromkeys(preferred_tools or []))
-    selected = []
+    ordered = []
     for name in preferred_tools:
         result = next((item for item in reversed(results) if item.get("tool") == name), None)
         if result is not None:
-            selected.append(result)
-    if not selected and results:
-        selected = [results[-1]]
-    lines = [_tool_result_fallback(result) for result in selected]
-    return "\n".join(line for line in lines if line).strip() or NO_ANSWER_REPLY
+            ordered.append(result)
+    if not ordered and results and not preferred_tools:
+        ordered = [results[-1]]
+
+    generic = None
+    seen = set()
+    for result in ordered:
+        line = _tool_result_fallback(result)
+        if not line:
+            continue
+        key = " ".join(line.split()).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if line in _GENERIC_FALLBACK_LINES:
+            if generic is None:
+                generic = line
+            continue
+        return line
+    if generic and not question:
+        return generic
+    if location_argument(question):
+        return "I couldn't retrieve current traffic evidence for that location."
+    if route_arguments(question):
+        return "I couldn't retrieve a current route estimate for that origin and destination."
+    if detect_intent(question or "") == "system":
+        return "I couldn't confirm the prediction system's current status."
+    if detect_intent(question or "") == "journey":
+        return "I couldn't retrieve current evidence for the monitored journey."
+    return NO_ANSWER_REPLY
+
+
+def _fallback_tools_for_question(question, preferred_tools):
+    """Prefer evidence sources for the latest topic over tools called for other context."""
+    route = route_arguments(question)
+    if route:
+        return ["plan_route"]
+    if location_argument(question):
+        return ["get_location_traffic"]
+    intent = detect_intent(question or "")
+    if intent == "system":
+        return ["get_system_status"]
+    if intent == "journey":
+        return ["get_journey", "get_journeys"]
+    if intent == "incidents":
+        return (["get_journey", "get_journeys", "get_incidents"]
+                if _route_specific_incident_question(question)
+                else ["get_incidents"])
+    if intent == "congestion":
+        return ["get_congestion_summary", "get_areas_to_avoid"]
+    if intent == "alternatives":
+        return ["get_route_recommendations"]
+    return list(preferred_tools or [])
 
 
 def _tool_result_fallback(result):
@@ -261,7 +689,13 @@ def _tool_result_fallback(result):
 
 
 def _result_evidence(results):
-    """Return evidence strings, numbers, journey ids, statuses and recommendations for a turn."""
+    """Return the evidence, the structured facts and the journey signals a turn produced.
+
+    ``facts`` is the structured view: every number becomes a :class:`GroundingFact` carrying the
+    metric (unit + scope), the tool it came from and whether the source was fresh. ``numbers`` and
+    ``typed_numbers`` are derived views kept for the checks that only need "is this figure anywhere
+    in the data" and "is it in the right unit+scope bucket".
+    """
     evidence_parts = []
     numbers = set()
     typed_numbers = {"delay": set(), "eta": set(), "remaining_eta": set(),
@@ -272,12 +706,20 @@ def _result_evidence(results):
                      "journey_count": set(), "switch_count": set(),
                      "city_incident_count": set(), "active_incident_count": set(),
                      "route_incident_count": set()}
+    facts = []
     journey_ids = set()
     statuses = set()
     has_recommendation = False
     has_journey_result = False
 
-    def collect_numbers(value, key=""):
+    def record(metric, value, source, fresh, journey_id=None):
+        value = float(value)
+        typed_numbers[metric].add(value)
+        facts.append(GroundingFact(metric=metric, value=value, unit=_METRIC_UNIT.get(metric, ""),
+                                   scope=_METRIC_SCOPE.get(metric, metric), source=source,
+                                   fresh=fresh, journey_id=journey_id))
+
+    def collect_numbers(value, key="", source="", fresh=True, journey_id=None):
         if isinstance(value, bool) or value is None:
             return
         if isinstance(value, (int, float)):
@@ -305,18 +747,20 @@ def _result_evidence(results):
                 "pct_heavy": "progress", "pct_moderate": "progress", "pct_free": "progress",
                 "route_coverage_pct": "progress", "sensor_coverage_pct": "progress",
                 "horizon_min": "horizon", "max_horizon_min": "horizon",
+                "horizons_min": "horizon",
                 "incident_count": "route_incident_count",
             }.get(key)
             if metric:
-                typed_numbers[metric].add(float(value))
+                record(metric, value, source, fresh, journey_id)
                 if metric in ("observed_speed", "forecast_speed", "free_flow_speed"):
                     typed_numbers["speed"].add(float(value))
         elif isinstance(value, dict):
+            current_journey_id = str(value.get("journey_id") or journey_id or "") or None
             for item_key, item in value.items():
-                collect_numbers(item, str(item_key))
+                collect_numbers(item, str(item_key), source, fresh, current_journey_id)
         elif isinstance(value, (list, tuple)):
             for item in value:
-                collect_numbers(item, key)
+                collect_numbers(item, key, source, fresh, journey_id)
         elif isinstance(value, str):
             for match in _NUMBER_RE.finditer(value):
                 try:
@@ -325,11 +769,18 @@ def _result_evidence(results):
                     if key == "rationale":
                         metric = _numeric_metric(value, match.start(), match.end())
                         if metric:
-                            typed_numbers[metric].add(number)
+                            record(metric, number, source, fresh, journey_id)
                 except ValueError:
                     continue
 
+    def journey_evidence(item):
+        return {key: value for key, value in item.items()
+                if key not in ("origin_coordinates", "destination_coordinates")}
+
     for result in results:
+        tool = str(result.get("tool") or "")
+        fresh = bool(result.get("ok", True)
+                     and result.get("availability") not in ("missing", "stale", "unavailable"))
         has_journey_result = has_journey_result or result.get("tool") in (
             "get_journey", "get_journeys", "get_route_recommendations")
         data = result.get("data") or {}
@@ -342,10 +793,10 @@ def _result_evidence(results):
             fresh_items = [item for item in journey_items
                            if isinstance(item, dict) and not item.get("stale")]
             if "journey" in data:
-                evidence_data = {"journey": fresh_items[0]} if fresh_items else {}
+                evidence_data = {"journey": journey_evidence(fresh_items[0])} if fresh_items else {}
             elif "journeys" in data:
                 evidence_data = {"journey_count": data.get("journey_count", 0),
-                                 "journeys": fresh_items}
+                                 "journeys": [journey_evidence(item) for item in fresh_items]}
             else:
                 evidence_data = data
         elif result.get("tool") == "get_route_recommendations":
@@ -355,7 +806,7 @@ def _result_evidence(results):
                 if isinstance(item, dict) and not item.get("stale")
             ]
         evidence_parts.append(str(evidence_data))
-        collect_numbers(evidence_data)
+        collect_numbers(evidence_data, source=tool, fresh=fresh)
         for key in ("journey",):
             item = evidence_data.get(key)
             if isinstance(item, dict):
@@ -393,7 +844,7 @@ def _result_evidence(results):
     for bucket in ("route_incident_count", "city_incident_count", "active_incident_count"):
         typed_numbers[bucket] |= incident_counts
     return (evidence, numbers, typed_numbers, journey_ids, statuses, has_recommendation,
-            has_journey_result)
+            has_journey_result, facts)
 
 
 def _has_positive_claim(text, terms):
@@ -403,6 +854,14 @@ def _has_positive_claim(text, terms):
                          re.IGNORECASE):
             return True
     return False
+
+
+# "forecasts cover +5 to +30 minutes": a forecast word followed closely by a coverage verb marks the
+# numbers as forecast horizons rather than ETAs. Kept narrow so an ETA that merely mentions a
+# forecast nearby still reads as an ETA.
+_HORIZON_COVER_RE = re.compile(
+    r"\bforecast\w*\b[^.!?]{0,24}\b(?:cover\w*|span\w*|extend\w*|up\s+to|run\w*|go(?:es)?\s+out)\b",
+    re.IGNORECASE)
 
 
 def _numeric_metric(text, number_start, number_end):
@@ -441,16 +900,17 @@ def _numeric_metric(text, number_start, number_end):
         return "saving"
     if number_text.endswith("%") or re.match(r"\s*%", after):
         return "progress"
+    incident_context = before[-80:] + " " + after[:80]
     if re.search(r"\b(?:incident|accident|jam|closure|hazard)s?\b", nearby):
         if re.search(r"\b(?:ahead|route|journey|path|in\s+front|on\s+the\s+road)\b",
-                     nearby):
+                     incident_context):
             return "route_incident_count"
-        if re.search(r"\bactive\b", nearby):
+        if re.search(r"\bactive\b", incident_context):
             return "active_incident_count"
         return "city_incident_count"
     if re.search(r"\bcongestion\s+events?\b", nearby):
         if re.search(r"\b(?:ahead|route|journey|path|in\s+front|on\s+the\s+road)\b",
-                     nearby):
+                     incident_context):
             return "route_incident_count"
         return "city_incident_count"
     if (re.search(r"\b(?:remaining|left)\s+(?:travel\s+)?"
@@ -459,7 +919,7 @@ def _numeric_metric(text, number_start, number_end):
             or re.search(r"\b(?:eta|arrival(?:\s+time)?|time)\s+"
                          r"(?:remaining|left)\s*$", before[-32:])
             or re.search(r"\b(?:remaining|left)\s*(?:(?:is|of|:)\s*)?$", before[-24:])
-            or re.match(r"\s*min(?:ute)?s?\s+(?:left|remaining|to\s+go)\b", after)):
+            or re.match(r"\s*min(?:ute)?s?\s+(?:left|remain(?:s|ing)?|to\s+go)\b", after)):
         return "remaining_eta"
     if re.search(r"\b(?:speed|km/h)\b", nearby):
         if re.search(r"\b(?:observed|current|tomtom)\b", nearby):
@@ -471,7 +931,16 @@ def _numeric_metric(text, number_start, number_end):
         return "speed"
     if re.search(r"\bprogress\b", nearby):
         return "progress"
-    if re.search(r"\b(?:forecast|horizon)\b", nearby):
+    # A forecast/horizon mention wins over the bare "N minutes" reading below: "forecasts cover
+    # +5 to +30 minutes" is a forecast horizon, not an ETA, and mis-tagging it as one was what made
+    # a system-status answer fail grounding with numeric_value_mismatched_metric_eta. The keyword is
+    # sought in a wider window than ``nearby`` because "forecasts" can fall just outside it -- the
+    # earlier 24-char window truncated it to "recasts", so the last number of a horizon list ("...
+    # 10 and 15 minutes") was still read as an ETA. The wider window is paired with a coverage verb
+    # ("forecasts cover/span") so a genuine ETA that merely sits near the word "forecast" is not
+    # swept up.
+    if (re.search(r"\bhorizons?\b", nearby)
+            or _HORIZON_COVER_RE.search(before[-80:] + " " + after[:24])):
         return "horizon"
     if (re.search(r"\b(?:eta|arrival|arrive|travel\s+time)\b", before[-22:])
             or re.match(r"\s*min(?:ute)?s?\b", after)):
@@ -508,28 +977,199 @@ def _contains_specific_live_claim(text):
                             "accident", "slowdown", "slow", "smooth"))
 
 
-def _has_unsupported_claim(text, results):
-    def reject(reason):
+def _route_evidence_used(text, results):
+    """True when the answer draws on the planned route's figures, names or limitation.
+
+    The relevance half of grounding for a route question: an answer that names the route's ETA,
+    distance, one of its endpoints, or honestly states a limitation is on-topic. An answer that
+    instead talks only about monitored journeys is not -- it may be perfectly accurate and still
+    dodge the question that was asked.
+    """
+    if _HEDGE_RE.search(text or ""):
+        return True
+    route_numbers = set()
+    route_names = set()
+    for result in results:
+        if result.get("tool") != "plan_route":
+            continue
+        data = result.get("data") or {}
+        for key in ("eta_min", "total_eta_min", "total_length_km"):
+            value = data.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                route_numbers.add(float(value))
+        for route in data.get("routes") or []:
+            if isinstance(route, dict):
+                for key in ("eta_min", "total_eta_min", "total_length_km"):
+                    value = route.get(key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        route_numbers.add(float(value))
+        for key in ("origin", "destination"):
+            place = data.get(key)
+            if isinstance(place, dict) and place.get("name"):
+                route_names.add(str(place["name"]).lower())
+    for match in _NUMBER_RE.finditer(text or ""):
+        try:
+            value = float(match.group(0).rstrip("%"))
+        except ValueError:
+            continue
+        if any(_numbers_match(value, supported) for supported in route_numbers):
+            return True
+    lowered = (text or "").lower()
+    if any(name in lowered for name in route_names):
+        return True
+    return bool(re.search(
+        r"\b(?:route|distance|eta|travel\s+time|drive|min|minutes?|km|km/h|faster|slower)\b",
+        lowered))
+
+
+_JOURNEY_EVIDENCE_TOOLS = frozenset({
+    "get_journey", "get_journeys", "get_route_recommendations",
+})
+_ROUTE_ESTIMATE_TOOLS = frozenset({"plan_route", "suggest_departure"})
+_JOURNEY_REFERENCE_RE = re.compile(
+    r"\b(?:my|your|monitored|current)\s+(?:journey|trip|route|eta|progress|arrival)\b|"
+    r"\b(?:journey|trip)\s+(?:eta|progress|status|delay)\b",
+    re.IGNORECASE)
+
+
+def _journey_scoped_question(question):
+    return bool(question and not route_arguments(question)
+                and (detect_intent(question) == "journey"
+                     or _JOURNEY_REFERENCE_RE.search(question)
+                     or _route_specific_incident_question(question)))
+
+
+def _journey_records(results):
+    """Fresh, authoritative journey records included in the current turn's tool results."""
+    records = []
+    for result in results:
+        if result.get("tool") not in _JOURNEY_EVIDENCE_TOOLS:
+            continue
+        data = result.get("data") or {}
+        candidates = ([data["journey"]] if isinstance(data.get("journey"), dict) else
+                      data.get("journeys") or data.get("decisions") or [])
+        records.extend(item for item in candidates
+                       if isinstance(item, dict) and not item.get("stale"))
+    return records
+
+
+def _journey_endpoint(item, endpoint):
+    value = item.get(endpoint)
+    if isinstance(value, dict):
+        value = value.get("name") or value.get("label")
+    if not value:
+        value = item.get(endpoint + "_name")
+    return str(value).strip() if value else None
+
+
+def _journey_route_pair(text):
+    pair = route_arguments(text)
+    if pair:
+        return pair
+    match = re.search(
+        r"\b(?:my|your|monitored|current)\s+(?:monitored\s+)?(?:journey|trip|route)\b"
+        r"[^,.?!]{0,24}\b(?P<origin>[A-Za-z][^,.?!]*?)\s+to\s+"
+        r"(?P<destination>[A-Za-z][^,.?!]*?)(?=\s+(?:with|has|is|eta|taking|at|and)\b"
+        r"|[,.?!]|$)",
+        text or "", re.IGNORECASE)
+    if not match:
+        return None
+    return tuple(value.strip(" .,!") for value in
+                 (match.group("origin"), match.group("destination")))
+
+
+def _metric_facts_support(value, metric, facts, question, selected_journey_id):
+    candidates = [fact for fact in facts if fact.metric == metric and fact.fresh]
+    if route_arguments(question):
+        candidates = [fact for fact in candidates if fact.source in _ROUTE_ESTIMATE_TOOLS]
+    elif _journey_scoped_question(question):
+        if metric == "journey_count":
+            candidates = [fact for fact in candidates if fact.source == "get_journeys"]
+            return any(_numbers_match(value, fact.value) for fact in candidates)
+        candidates = [fact for fact in candidates
+                      if fact.source in _JOURNEY_EVIDENCE_TOOLS]
+        requested_id = selected_journey_id
+        match = JOURNEY_ID_RE.search(question or "")
+        if match:
+            requested_id = match.group(1)
+        if not requested_id:
+            ids = {fact.journey_id for fact in candidates if fact.journey_id}
+            requested_id = next(iter(ids)) if len(ids) == 1 else None
+        candidates = [fact for fact in candidates
+                      if requested_id and fact.journey_id == requested_id]
+    return any(_numbers_match(value, fact.value) for fact in candidates)
+
+
+def _answer_uses_question_scope(text, question, results):
+    """Reject an answer grounded in the wrong domain even when its facts are individually true."""
+    if not question or _HEDGE_RE.search(text or ""):
+        return True
+    names = {str(result.get("tool") or "") for result in results}
+    monitored_journey_claim = bool(re.search(
+        r"\b(?:my|your|monitored|current)\s+(?:monitored\s+)?(?:journey|trip)\b",
+        text or "", re.IGNORECASE))
+    if monitored_journey_claim and not _journey_scoped_question(question):
+        return False
+    if route_arguments(question):
+        return ("plan_route" in names and _route_evidence_used(text, results))
+    if location_argument(question):
+        return ("get_location_traffic" in names
+                and bool(re.search(r"\b(?:traffic|congestion|speed|conditions?|heavy|"
+                                   r"moderate|free[- ]flow|jam)\b", text or "", re.IGNORECASE)))
+    intent = detect_intent(question)
+    if intent == "system":
+        return "get_system_status" in names and bool(_SYSTEM_STATUS_CLAIM_RE.search(text or ""))
+    if intent == "journey":
+        journey_answer = bool(re.search(
+            r"\b(?:journey|trip|eta|arrival|arrive|progress|delay|remaining|left|"
+            r"minutes?|mins?)\b", text or "", re.IGNORECASE))
+        return bool(names & _JOURNEY_EVIDENCE_TOOLS) and journey_answer
+    if intent == "incidents":
+        if _route_specific_incident_question(question):
+            return bool(names & _JOURNEY_EVIDENCE_TOOLS) and bool(
+                _ROUTE_INCIDENT_CLAIM_RE.search(text or ""))
+        return "get_incidents" in names and bool(_CITY_INCIDENT_CLAIM_RE.search(text or ""))
+    if intent == "congestion":
+        return bool(names & {
+            "get_congestion_summary", "get_location_traffic", "get_traffic_forecast",
+            "get_areas_to_avoid",
+        })
+    return True
+
+
+def _has_unsupported_claim(text, results, question=None, reason_sink=None,
+                           selected_journey_id=None):
+    """True when ``text`` makes a claim the turn's evidence does not support, or ignores the question.
+
+    ``question`` is optional so callers that only have the answer (and the tests written before
+    relevance existed) keep working; when it is supplied, a content-free non-answer to a real
+    live-data question is rejected as irrelevant as well as a fabricated figure being rejected as
+    inaccurate.
+
+    ``reason_sink`` is an optional list; the rejection category is appended to it so a caller can
+    record *why* grounding failed in one structured diagnostic line. It never changes the return
+    value or the log output.
+    """
+    def reject(reason, facts=()):
         source_names = sorted({
             str(result.get("tool") or "unknown") for result in results
             if result.get("tool") in _SOURCE_TOOLS
         })
         LOG.info("Grounding rejected provider response: reason=%s tools=%s",
                  reason, source_names)
+        if reason_sink is not None:
+            reason_sink.append(reason)
+        if facts:
+            # Structured diagnostics: which unit+scope buckets the evidence covered (no values, so
+            # nothing sensitive is logged) -- enough to see why relevance failed without the text.
+            LOG.info("Grounding fact scope: reason=%s metrics=%s",
+                     reason, sorted({str(fact.metric) for fact in facts}))
         return True
 
     source_results = [result for result in results if result.get("tool") in _SOURCE_TOOLS]
     if not source_results:
         return (reject("live_claim_without_source")
                 if _contains_specific_live_claim(text) else False)
-    unavailable_results = [
-        result for result in source_results
-        if not result.get("ok", True)
-        or result.get("availability") in ("missing", "stale", "unavailable")
-    ]
-    if any(_claims_current_source_data(text, result.get("tool"))
-           for result in unavailable_results):
-        return reject("current_claim_from_unavailable_source")
     available_results = [
         result for result in source_results
         if result.get("ok", True)
@@ -539,10 +1179,27 @@ def _has_unsupported_claim(text, results):
         return (reject("live_claim_without_available_source")
                 if _contains_specific_live_claim(text) else False)
     (evidence, numbers, typed_numbers, journey_ids, statuses, has_recommendation,
-     has_journey_result) = \
+     has_journey_result, facts) = \
         _result_evidence(available_results)
-    has_journey_result = has_journey_result or any(
-        result.get("tool") in ("get_journey", "get_journeys") for result in source_results)
+    journey_records = _journey_records(available_results)
+    journey_scoped = _journey_scoped_question(question)
+    if journey_scoped:
+        target_id = selected_journey_id
+        requested = JOURNEY_ID_RE.search(question or "")
+        if requested:
+            target_id = requested.group(1)
+        if target_id:
+            journey_records = [item for item in journey_records
+                               if str(item.get("journey_id") or "") == str(target_id)]
+        elif len({str(item.get("journey_id")) for item in journey_records
+                  if item.get("journey_id")}) != 1:
+            journey_records = []
+        statuses = {str(item.get("journey_state") or "").lower()
+                    for item in journey_records if item.get("journey_state")}
+        journey_ids = {str(item.get("journey_id")) for item in journey_records
+                       if item.get("journey_id")}
+        has_journey_result = bool(journey_records) or any(
+            result.get("tool") in _JOURNEY_EVIDENCE_TOOLS for result in source_results)
     if (_CITY_INCIDENT_CLAIM_RE.search(text)
             and not _ROUTE_INCIDENT_CLAIM_RE.search(text)
             and _unsupported_city_incident_claim(text, available_results)):
@@ -564,20 +1221,20 @@ def _has_unsupported_claim(text, results):
             value = float(match.group(0).rstrip("%"))
         except ValueError:
             continue
-        if not any(abs(value - supported) < 0.000001 for supported in numbers):
+        if not any(_numbers_match(value, supported) for supported in numbers):
             return reject("unsupported_numeric_value")
         metric = _numeric_metric(text, match.start(), match.end())
-        if metric and not any(abs(value - supported) < 0.000001
-                              for supported in typed_numbers[metric]):
+        if metric and not _metric_facts_support(
+                value, metric, facts, question, selected_journey_id):
             return reject("numeric_value_mismatched_metric_%s" % metric)
     for word, value in _NUMBER_WORDS.items():
         match = re.search(r"\b%s\b" % word, text, re.IGNORECASE)
         if match:
-            if not any(abs(value - supported) < 0.000001 for supported in numbers):
+            if not any(_numbers_match(value, supported) for supported in numbers):
                 return reject("unsupported_number_word")
             metric = _numeric_metric(text, match.start(), match.end())
-            if metric and not any(abs(value - supported) < 0.000001
-                                  for supported in typed_numbers[metric]):
+            if metric and not _metric_facts_support(
+                    value, metric, facts, question, selected_journey_id):
                 return reject("number_word_mismatched_metric_%s" % metric)
     if _ALTERNATIVE_CLAIM_RE.search(text) and not has_recommendation:
         return reject("alternative_claim_without_recommendation")
@@ -593,6 +1250,25 @@ def _has_unsupported_claim(text, results):
             return reject("unsupported_completed_journey_status")
         if _has_positive_claim(text, ("expired",)) and "expired" not in statuses:
             return reject("unsupported_expired_journey_status")
+    if journey_scoped and _JOURNEY_REFERENCE_RE.search(text):
+        answer_route = _journey_route_pair(text)
+        if answer_route:
+            target_id = selected_journey_id
+            requested = JOURNEY_ID_RE.search(question or "")
+            if requested:
+                target_id = requested.group(1)
+            matching = [item for item in journey_records
+                        if not target_id or str(item.get("journey_id") or "") == str(target_id)]
+            if len(matching) != 1:
+                return reject("journey_identity_unverified")
+            origin = _journey_endpoint(matching[0], "origin")
+            destination = _journey_endpoint(matching[0], "destination")
+            if not origin or not destination:
+                return reject("journey_identity_unverified")
+            normalize = lambda value: re.sub(r"\s+", " ", value).strip(" .,!").casefold()
+            if (normalize(answer_route[0]) != normalize(origin)
+                    or normalize(answer_route[1]) != normalize(destination)):
+                return reject("journey_identity_mismatch")
     for term in ("heavy", "moderate", "free-flow", "congested", "blocked", "accident",
                  "slowdown", "slow", "smooth"):
         if re.search(r"\b%s\b" % re.escape(term), text, re.IGNORECASE) and term not in evidence:
@@ -600,6 +1276,18 @@ def _has_unsupported_claim(text, results):
     if _ROUTE_INCIDENT_CLAIM_RE.search(text) and _unsupported_route_incident_claim(
             text, available_results):
         return reject("unsupported_route_incident_claim")
+    # A route question answered with a journey-status statement (or anything that never touches the
+    # planned route) is relevant-proof positive but off-topic: it must fail grounding anyway.
+    if (question is not None
+            and route_arguments(question)
+            and any(result.get("tool") == "plan_route" for result in available_results)
+            and _JOURNEY_SCOPE_ANSWER_RE.search(text)
+            and not _route_evidence_used(text, available_results)):
+        return reject("answer_does_not_address_question", facts)
+    if question is not None and _is_generic_non_answer(text, source_results, question):
+        return reject("answer_does_not_address_question", facts)
+    if not _answer_uses_question_scope(text, question, available_results):
+        return reject("answer_does_not_address_question", facts)
     return False
 
 
@@ -676,6 +1364,11 @@ def _fastest_route_supported(results):
         data = result.get("data") or {}
         routes = [item for item in data.get("routes") or [] if isinstance(item, dict)]
         if len(routes) >= 2 and data.get("fastest_rank"):
+            return True
+        # The plan itself labelled a route the fastest -- its headline says so ("... by the fastest
+        # route ...") and it ranked the candidates itself, so a model that repeats that wording is
+        # echoing the source, not inventing a comparison. Rejecting the echo is a false positive.
+        if routes and data.get("fastest_rank") and "fastest" in str(result.get("headline") or "").lower():
             return True
     return False
 
@@ -890,6 +1583,92 @@ def _route_incident_fallback(results):
         return "The route-incident data is incomplete, so I can't confirm incidents ahead."
     return None
 
+
+def _alternative_check_failed(journey):
+    """True when Journey Intelligence recorded that its alternative-route search did not complete.
+
+    Prefers the structured ``alternative_state`` the journey tool publishes; falls back to the raw
+    ``find_alternatives`` trace for a journey that carries only its evaluation. A search that ran,
+    or was deliberately skipped, is a real "no alternative" outcome; a FAILED search means the
+    alternatives could not be evaluated, so the agent must say it cannot confirm.
+    """
+    state = journey.get("alternative_state")
+    if state is not None:
+        return state == "unavailable"
+    evaluation = journey.get("evaluation") or []
+    if not isinstance(evaluation, list):
+        return False
+    for entry in evaluation:
+        if not isinstance(entry, dict) or entry.get("tool") != "find_alternatives":
+            continue
+        if not entry.get("skipped") and not entry.get("ok", True):
+            return True
+    return False
+
+
+def _alternative_route_fallback(results):
+    """A grounded answer for an alternative-route question when the model's claim is unsupported.
+
+    It keeps two outcomes apart: a fresh decision that recommends no alternative ("nothing usable
+    was found") versus data that is stale, missing, or could not be evaluated ("I can't confirm").
+    Collapsing the two into a single sentence is what made the assistant sound as though it had
+    checked when it had not.
+    """
+    # A freshly planned route carries its own route count; prefer that concrete answer.
+    for plan in reversed([item for item in results
+                          if item.get("tool") == "plan_route" and item.get("ok", True)
+                          and item.get("availability") in ("live", "empty")]):
+        data = plan.get("data") or {}
+        origin = (data.get("origin") or {}).get("name")
+        destination = (data.get("destination") or {}).get("name")
+        label = ("%s to %s" % (origin, destination)) if origin and destination else "that route"
+        count = data.get("route_count")
+        if isinstance(count, int) and not isinstance(count, bool):
+            if count <= 1:
+                return ("I planned %s and only one usable route came back, so there is no "
+                        "alternative route to compare right now." % label)
+            return ("I planned %s and found %d route(s); the fastest is the one to take. I can't "
+                    "confirm a quicker alternative from this data." % (label, count))
+    journeys, availability = _route_journeys(results)
+    known_ids = {str(item.get("journey_id")) for item in journeys if item.get("journey_id")}
+    if len(known_ids) > 1:
+        return ("I found multiple journeys, so I can't tell which one you mean. Which journey are "
+                "you asking about?")
+    recommended = [item for item in journeys if isinstance(item.get("alternative"), dict)]
+    if recommended:
+        item = recommended[0]
+        label = item.get("label") or item.get("journey_id") or "your journey"
+        gain = (item["alternative"] or {}).get("gain_min")
+        if isinstance(gain, (int, float)) and not isinstance(gain, bool):
+            return ("A faster route is recommended for %s, saving about %s minutes."
+                    % (label, ("%s" % round(float(gain), 1))))
+        return "A faster route is recommended for %s." % label
+    active = [item for item in journeys
+              if item.get("journey_state") == "active" and not item.get("stale")]
+    if active:
+        journey = active[0]
+        label = journey.get("label") or journey.get("journey_id") or "your journey"
+        if _alternative_check_failed(journey):
+            return ("The latest Journey Intelligence check for %s could not evaluate alternative "
+                    "routes, so I can't confirm whether a faster route exists." % label)
+        return ("The latest Journey Intelligence check for %s is not recommending an alternative "
+                "route right now." % label)
+    if any(item.get("journey_state") == "active" and item.get("stale") for item in journeys):
+        return ("The latest route decision is stale, so I can't confirm whether a faster route is "
+                "available right now.")
+    if journeys and all(item.get("journey_state") == "completed" for item in journeys):
+        return "That journey is completed; there is no current route recommendation for it."
+    if availability == "missing":
+        return ("Journey data has not been published yet, so I can't check for an alternative "
+                "route.")
+    if availability == "unavailable":
+        return ("Journey data is unavailable right now, so I can't check for an alternative route.")
+    if availability == "empty":
+        return ("You're not watching a journey, so there is nothing to compare an alternative route "
+                "against.")
+    return None
+
+
 @dataclass(frozen=True)
 class ToolInvocation:
     """A record of one tool call this turn made, kept for the caller and for tests."""
@@ -956,29 +1735,43 @@ class InteractionAgent:
         return self.memory.create_session(context=context)
 
     # -- one turn --------------------------------------------------------------
-    def answer(self, message: str, session_id: Optional[str] = None) -> AgentReply:
+    def answer(self, message: str, session_id: Optional[str] = None,
+               journey_id: Optional[str] = None) -> AgentReply:
         """Answer one user message. Never raises; failures come back as an :class:`AgentReply`.
 
         Without ``session_id`` this is a stateless single turn. With one, the turn is part of a
         conversation: prior messages are replayed as context, this turn is stored, and the same
         ``session_id`` comes back on the reply.
+
+        ``journey_id`` is the journey the traveller has selected on the dashboard. It is carried as
+        context -- not as evidence -- so the agent treats "my journey" as that journey. An origin
+        and destination named in the message, or a journey id typed in the message, always takes
+        priority over the selection.
         """
         text = (message or "").strip()
         if not text:
             return AgentReply(text=EMPTY_QUESTION_REPLY, provider=self.provider.name,
                               session_id=session_id)
+        started = time.perf_counter()
+        last_response: Any = None
 
         session = session_id or None
         use_memory = bool(session) and self.memory.enabled
         history: List[Dict[str, str]] = []
-        context: Optional[Dict[str, Any]] = None
+        context: Dict[str, Any] = {}
         if use_memory:
             session = self.memory.ensure_session(session)
             history = [{"role": item["role"],
                         "content": strip_thinking_tags(item.get("content", ""))}
-                       for item in self.memory.history(session)]
-            context = self.memory.get_context(session)
+                       for item in self.memory.history(session)[-2:]]
+            context = dict(self.memory.get_context(session) or {})
             self.memory.add_message(session, "user", text)
+        # The dashboard selection is this turn's context. It is expressed as a distinct key so a
+        # provider can tell "the journey the traveller is looking at" from a journey merely
+        # mentioned earlier. Passing it also keeps a session-less turn resolvable.
+        if journey_id:
+            context["selected_journey_id"] = str(journey_id)
+        context_arg = _provider_context(text, context)
 
         messages: List[Dict[str, Any]] = list(history) + [{"role": "user", "content": text}]
         tool_specs = self.registry.specs()
@@ -986,8 +1779,18 @@ class InteractionAgent:
         results: List[Dict[str, Any]] = []
         preferred_tools: List[str] = []
 
-        required_calls = ([] if isinstance(self.provider, BedrockConverseProvider)
-                          else _required_tool_calls(text, context))
+        # A route enquiry the traveller is part-way through ("...to BMS College" -> "Banashankari")
+        # continues with the endpoint they just supplied, ahead of any dashboard selection, so the
+        # reply finishes the route they asked about instead of reporting the selected journey.
+        clarification = _clarification_call(text, context, self.registry)
+        if clarification:
+            required_calls = [clarification]
+        elif isinstance(self.provider, BedrockConverseProvider):
+            # The model selects its own tools semantically; the only evidence offered up front is a
+            # fresh read of the journey the traveller has actually selected.
+            required_calls = [call for call in (_selected_journey_seed(text, context),) if call]
+        else:
+            required_calls = _required_tool_calls(text, context)
         if required_calls:
             preferred_tools.append(required_calls[0][0])
         for name, arguments in required_calls:
@@ -1002,42 +1805,58 @@ class InteractionAgent:
                              "tool_calls": [{"id": call_id, "name": name,
                                              "arguments": dict(arguments)}]})
             messages.append({"role": "tool", "tool_call_id": call_id,
-                             "name": name, "result": result})
+                             "name": name, "result": _compact_for_prompt(result)})
 
         final_text: Optional[str] = None
         error: Optional[str] = None
         step = 0
-        grounding_retry_used = False
-        while step < MAX_STEPS:
+        # ``budget`` bounds the rounds that fetch evidence (each tool-call round); ``step`` counts
+        # every model turn and is what the reply reports. Keeping them apart lets a corrective
+        # retry re-word an answer without eating into the budget that real orchestration needs.
+        budget = 0
+        ground_retries = 0
+        grounding_reasons: List[str] = []
+        fallback_activated = False
+        while budget < MAX_STEPS:
             step += 1
-            response = self._converse(messages, tool_specs, context)
+            response = self._converse(messages, tool_specs, context_arg)
             if isinstance(response, AgentReply):                 # provider failed, already shaped
                 final_text, error = response.text, response.error
                 break
+            last_response = response
             if not response.wants_tools:
                 candidate = (response.text or "").strip() or NO_ANSWER_REPLY
                 if (isinstance(self.provider, BedrockConverseProvider)
-                        and not grounding_retry_used
+                        and ground_retries < GROUNDING_RETRY_LIMIT
                         and candidate not in (NO_ANSWER_REPLY, STEP_LIMIT_REPLY)
-                        and _has_unsupported_claim(candidate, results)):
-                    grounding_retry_used = True
+                        and _has_unsupported_claim(candidate, results, question=text,
+                                                   selected_journey_id=_selected_journey_id(context),
+                                                   reason_sink=grounding_reasons)):
+                    # Re-wording fetches no new evidence, so it does not consume the budget.
+                    ground_retries += 1
                     messages.append({"role": "assistant", "content": strip_thinking_tags(candidate)})
                     messages.append({"role": "user", "content": GROUNDING_RETRY_INSTRUCTION})
                     continue
                 final_text = candidate
                 break
+            budget += 1
             response_calls = list(response.tool_calls)
             for call in response_calls:
                 if call.name not in preferred_tools:
                     preferred_tools.append(call.name)
             if (isinstance(self.provider, BedrockConverseProvider)
                     and any(call.name == "get_incidents" for call in response_calls)
+                    and _route_specific_incident_question(text)
                     and not any(call.name == "get_journeys" for call in response_calls)
+                    and not any(call.name == "get_journey" for call in response_calls)
                     and not any(result.get("tool") in ("get_journey", "get_journeys")
                                 for result in results)):
+                selected = _selected_journey_id(context)
                 response_calls.append(ToolCall(
-                    name="get_journeys", arguments={},
-                    id="related-get_journeys-%d" % step))
+                    name="get_journey" if selected else "get_journeys",
+                    arguments={"journey_id": selected} if selected else {},
+                    id=("related-get_journey-%d" if selected else
+                        "related-get_journeys-%d") % step))
             messages.append({"role": "assistant", "content": response.text or "",
                              "tool_calls": [{"id": call.id, "name": call.name,
                                              "arguments": dict(call.arguments)}
@@ -1058,26 +1877,57 @@ class InteractionAgent:
                 else:
                     result = cached
                 messages.append({"role": "tool", "tool_call_id": call.id or call.name,
-                                 "name": call.name, "result": result})
+                                 "name": call.name, "result": _compact_for_prompt(result)})
         if final_text is None:
             final_text = STEP_LIMIT_REPLY
         final_text = strip_thinking_tags(final_text) or NO_ANSWER_REPLY
         if (error is None and final_text not in (NO_ANSWER_REPLY, STEP_LIMIT_REPLY)
-                and _has_unsupported_claim(final_text, results)):
+                and _has_unsupported_claim(final_text, results, question=text,
+                                           selected_journey_id=_selected_journey_id(context),
+                                           reason_sink=grounding_reasons)):
+            fallback_activated = True
             LOG.info("Using grounded fallback: selected_tools=%s result_tools=%s",
                      preferred_tools,
                      sorted({str(result.get("tool") or "unknown") for result in results}))
-            if _ROUTE_INCIDENT_CLAIM_RE.search(final_text):
+            fallback_tools = _fallback_tools_for_question(text, preferred_tools)
+            if route_arguments(text):
+                final_text = _tool_fallback(results, ["plan_route"], question=text)
+            elif location_argument(text):
+                final_text = _tool_fallback(results, ["get_location_traffic"], question=text)
+            elif _ALTERNATIVE_CLAIM_RE.search(final_text):
+                final_text = (_alternative_route_fallback(results)
+                              or _tool_fallback(results, fallback_tools, question=text)
+                              if results else
+                              "I can't confirm alternative routes without current journey data.")
+            elif _ROUTE_INCIDENT_CLAIM_RE.search(final_text):
                 final_text = (_route_incident_fallback(results)
-                              or _tool_fallback(results, preferred_tools)
+                              or _tool_fallback(results, fallback_tools, question=text)
                               if results else
                               "I can't confirm route incidents without current journey data.")
             else:
-                final_text = (_tool_fallback(results, preferred_tools)
+                final_text = (_tool_fallback(results, fallback_tools, question=text)
                               if results else NO_ANSWER_REPLY)
 
         if use_memory:
-            self._persist(session, text, final_text, invocations, results)
+            # Whether this reply actually answered the question. A grounded fallback is still a
+            # data-backed answer; only the non-answers (no data, step limit, provider failure) are
+            # flagged so a later turn is told the previous message was not an answer.
+            grounded = (error is None
+                        and final_text not in (NO_ANSWER_REPLY, STEP_LIMIT_REPLY,
+                                               PROVIDER_ERROR_REPLY))
+            requested_selection = str(journey_id) if journey_id else _selected_journey_id(context)
+            self._persist(session, text, final_text, invocations, results,
+                          selection=_selection_to_carry(requested_selection, results),
+                          grounded=grounded)
+
+        _log_turn(
+            session=session, provider=self.provider.name,
+            selected_journey=(str(journey_id) if journey_id else _selected_journey_id(context)),
+            chosen_tools=preferred_tools, invocations=invocations,
+            steps=step, retries=ground_retries, fallback=fallback_activated,
+            grounding_reasons=grounding_reasons, error=error, response=last_response,
+            explicit_route=bool(route_arguments(text)),
+            duration_ms=int((time.perf_counter() - started) * 1000))
 
         return AgentReply(text=final_text, provider=self.provider.name, tool_calls=invocations,
                           steps=step, error=error, session_id=session)
@@ -1095,12 +1945,34 @@ class InteractionAgent:
             return AgentReply(text=PROVIDER_ERROR_REPLY, provider=self.provider.name,
                               error=str(exc))
 
-    def _persist(self, session, question, answer_text, invocations, results):
-        """Store the turn. A memory failure must never lose the answer the traveller already has."""
+    def _persist(self, session, question, answer_text, invocations, results,
+                 selection=None, grounded=True):
+        """Store the turn. A memory failure must never lose the answer the traveller already has.
+
+        Context carried forward is limited to what a tool actually reported (topic, journey ids,
+        places) plus the dashboard selection and whether the reply was data-backed. The selection is
+        rewritten every turn -- set when still valid, dropped once its journey finishes -- so a
+        follow-up keeps the traveller's journey without ever resurrecting a completed one.
+        """
         try:
             self.memory.add_message(session, "assistant", answer_text,
                                     tool_calls=[call.as_dict() for call in invocations] or None)
-            self.memory.update_context(session, **context_update(question, invocations, results))
+            changes = context_update(question, invocations, results)
+            changes["last_answer_grounded"] = bool(grounded)
+            remove = []
+            if selection:
+                changes["selected_journey_id"] = selection
+            else:
+                remove.append("selected_journey_id")
+            # An unfinished route enquiry is remembered across turns so the traveller's next message
+            # can supply the missing endpoint; it is forgotten once the route resolves or the
+            # traveller moves on to a new topic.
+            pending_action, pending_value = _pending_route_update(question, invocations, results)
+            if pending_action == "set":
+                changes["pending_route"] = pending_value
+            elif pending_action == "clear":
+                remove.append("pending_route")
+            self.memory.update_context(session, remove=tuple(remove), **changes)
         except Exception as exc:                                 # noqa: BLE001 - memory is optional
             LOG.warning("could not persist interaction turn for %s: %s", session, exc)
 
@@ -1174,12 +2046,59 @@ def _places_from(data) -> List[str]:
     return places
 
 
+def _log_turn(session, provider, selected_journey, chosen_tools, invocations,
+              steps, retries, fallback, grounding_reasons, error, response, duration_ms,
+              explicit_route=False):
+    """Emit one structured, greppable diagnostic line for a turn.
+
+    It records only what helps diagnose a turn -- which tools ran and whether they succeeded, data
+    availability, retries, grounding rejections, fallback activation, stop reason, token usage and
+    duration. It never records the question, the answer, the model's reasoning, a credential or a
+    session token, so it is safe to leave enabled at INFO in production. Diagnostics must never
+    break a turn, so a record that cannot be serialised degrades to a short summary line.
+    """
+    def ordered_unique(items):
+        return list(dict.fromkeys(str(item) for item in items or [] if item))
+
+    record = {
+        "session": session,
+        "provider": provider,
+        "selected_journey": selected_journey,
+        "tools_chosen": ordered_unique(chosen_tools),
+        "tools_run": [{"tool": call.name, "ok": call.ok, "availability": call.availability}
+                      for call in invocations],
+        # Which tools actually returned usable evidence this turn (intent/evidence scope), so a
+        # reader can tell a route turn from a journey one without the question or the answer.
+        "evidence_tools": ordered_unique(
+            call.name for call in invocations
+            if call.ok and call.availability in ("live", "empty")),
+        # Whether the message carried its own origin/destination. This is the intent-selection
+        # signal for the "new route enquiry vs selected journey" failure: True means the selection
+        # must not have been substituted for the route the traveller named.
+        "explicit_route": bool(explicit_route),
+        "steps": steps,
+        "retries": retries,
+        "grounded_fallback": bool(fallback),
+        "grounding_reasons": ordered_unique(grounding_reasons),
+        "provider_error": bool(error),
+        "stop_reason": getattr(response, "stop_reason", None),
+        "usage": getattr(response, "usage", None),
+        "duration_ms": duration_ms,
+    }
+    try:
+        LOG.info("%s %s", DIAGNOSTIC_PREFIX, json.dumps(record, sort_keys=True, default=str))
+    except (TypeError, ValueError):                              # diagnostics never raise
+        LOG.info("%s provider=%s steps=%s duration_ms=%s",
+                 DIAGNOSTIC_PREFIX, provider, steps, duration_ms)
+
+
 def build_agent(config: Optional[InteractionConfig] = None) -> InteractionAgent:
     """Build the agent with the configured provider and the real read-only tools."""
     return InteractionAgent(config=config)
 
 
 def answer(message: str, session_id: Optional[str] = None,
-           config: Optional[InteractionConfig] = None) -> AgentReply:
+           config: Optional[InteractionConfig] = None,
+           journey_id: Optional[str] = None) -> AgentReply:
     """Convenience one-shot: build a default agent and answer a single message."""
-    return build_agent(config).answer(message, session_id=session_id)
+    return build_agent(config).answer(message, session_id=session_id, journey_id=journey_id)

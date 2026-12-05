@@ -1242,6 +1242,9 @@
       await taEnsureSession();
       const body = { message };
       if (taSession && taSession.session_id) body.session_id = taSession.session_id;
+      // Tell the agent which journey the traveller is looking at, so "my journey" means it. The
+      // agent still treats an origin and destination in the message as taking priority.
+      if (journey && journey.id) body.journey_id = journey.id;
       const data = await taWithAuth(() => taApi("/api/chat", { method: "POST", body }));
       if (data && data.session_id && data.session_token) {
         taSaveSession({ session_id: data.session_id, session_token: data.session_token });

@@ -270,13 +270,19 @@ class ConversationMemory:
         session = self.get_session(session_id)
         return dict(session["context"]) if session else {}
 
-    def update_context(self, session_id: str, **changes) -> Dict[str, Any]:
+    def update_context(self, session_id: str, remove=(), **changes) -> Dict[str, Any]:
         """Merge changes into a session's context and return the result.
 
         List-valued keys (journey ids, places) are merged newest-first, de-duplicated and capped, so
         remembering a new journey never forgets the one still being discussed.
+
+        ``remove`` drops keys outright. A ``None`` value means "no change" (so an absent field does
+        not clobber an existing one), which is why removal is a separate, explicit argument: the
+        selected-journey key must be forgotten once its journey completes, not merely left alone.
         """
         current = self.get_context(session_id)
+        for key in remove:
+            current.pop(key, None)
         for key, value in changes.items():
             if value is None:
                 continue

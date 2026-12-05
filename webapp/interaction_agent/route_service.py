@@ -22,6 +22,10 @@ as an observation.
 from __future__ import annotations
 
 import math
+import re
+import secrets
+import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from webapp import routing
@@ -31,6 +35,12 @@ EARTH_RADIUS_M = 6371000.0
 DEFAULT_K_PATHS = 3
 CORRIDOR_LIMIT = 8
 INCIDENT_STATES = ("active", "recovering", "watch")
+
+# A monitoring request issues a short code the traveller must echo back. Only a code the *user* has
+# echoed becomes valid, so the model can never authorise monitoring on its own.
+CONFIRMATION_PREFIX = "CFM-"
+CONFIRMATION_CODE_RE = re.compile(r"\bCFM-[0-9A-F]{6}\b")
+CONFIRMATION_TTL_SECONDS = 900.0
 
 
 def _out(availability, headline, details=None, data=None, ok=True, error=None):
@@ -43,6 +53,70 @@ def _num(value, digits=1):
         return round(float(value), digits)
     except (TypeError, ValueError):
         return None
+
+
+class ConfirmationLedger:
+    """Server-side, user-validated confirmations for journey monitoring.
+
+    A monitoring request issues a short one-time code, which the traveller is asked to echo back.
+    The code only becomes usable once the traveller has echoed it in their *own* message -- the
+    chat handler records that here, and the model never can. The model can see the code (it is in
+    the tool result), but seeing it is not confirming it: the code stays unusable until a user
+    message carries it. This is what stops the LLM from independently authorising monitoring.
+
+    An injected ``now`` lets tests control expiry without sleeping.
+    """
+
+    def __init__(self, ttl_seconds=CONFIRMATION_TTL_SECONDS, now=None):
+        self._ttl = ttl_seconds
+        self._now = now or time.monotonic
+        self._lock = threading.Lock()
+        self._entries: Dict[str, Dict[str, Any]] = {}   # code -> {fingerprint, confirmed, created}
+
+    def _purge(self):
+        cutoff = self._now() - self._ttl
+        with self._lock:
+            for code in [c for c, e in self._entries.items() if e["created"] < cutoff]:
+                self._entries.pop(code, None)
+
+    def issue(self, fingerprint):
+        """Create a fresh, unconfirmed code for a route fingerprint. Returns the code."""
+        self._purge()
+        with self._lock:
+            for _ in range(32):
+                code = CONFIRMATION_PREFIX + secrets.token_hex(3).upper()
+                if code not in self._entries:
+                    self._entries[code] = {"fingerprint": str(fingerprint), "confirmed": False,
+                                           "created": self._now()}
+                    return code
+            return None
+
+    def confirm_from_message(self, message):
+        """Mark any code the *user* echoed as confirmed. Returns the codes confirmed this call.
+
+        This is the only path that can confirm a code: it is driven by the inbound user message at
+        the API boundary, never by model output or a tool argument.
+        """
+        self._purge()
+        confirmed = []
+        with self._lock:
+            for code in CONFIRMATION_CODE_RE.findall(str(message or "").upper()):
+                entry = self._entries.get(code)
+                if entry is not None and not entry["confirmed"]:
+                    entry["confirmed"] = True
+                    confirmed.append(code)
+        return confirmed
+
+    def is_confirmed(self, code, fingerprint):
+        """True only when this exact code was echoed by the user AND matches the route."""
+        self._purge()
+        entry = self._entries.get(str(code or "").strip().upper())
+        return bool(entry and entry["confirmed"] and entry["fingerprint"] == str(fingerprint))
+
+    def consume(self, code):
+        """Drop a code once it has been used, so it cannot authorise a second journey."""
+        with self._lock:
+            self._entries.pop(str(code or "").strip().upper(), None)
 
 
 def _haversine_m(lat, lon, lats, lons):
@@ -81,7 +155,7 @@ class RouteService:
     def __init__(self, sources=None, graph_provider=None, spots_provider=None,
                  forecast_fetcher=None, incidents_provider=None, features_provider=None,
                  health_provider=None, free_flow_provider=None, journey_agent=None,
-                 landmarks=None):
+                 landmarks=None, confirmations=None):
         self.sources = sources
         self._graph_provider = graph_provider
         self._spots_provider = spots_provider
@@ -92,13 +166,16 @@ class RouteService:
         self._free_flow_provider = free_flow_provider
         self.journey_agent = journey_agent
         self._landmarks = landmarks
+        # The confirmation ledger is shared with the API so a user message can confirm a code the
+        # monitoring tool issued. A private ledger is created only when none is supplied.
+        self.confirmations = confirmations if confirmations is not None else ConfirmationLedger()
         self._entries = None
         self._spot_index = None
 
     @classmethod
-    def from_sources(cls, sources, journey_agent=None):
+    def from_sources(cls, sources, journey_agent=None, confirmations=None):
         """Build a service on top of an existing :class:`LiveDataSources`-like reader."""
-        return cls(sources=sources, journey_agent=journey_agent)
+        return cls(sources=sources, journey_agent=journey_agent, confirmations=confirmations)
 
     # --------------------------------------------------------------- lazy providers
     def graph(self):
@@ -755,12 +832,15 @@ class RouteService:
         return _out("live" if eta_min is not None else "empty", headline, details, data)
 
     # --------------------------------------------------------------- monitoring
-    def start_monitoring(self, origin, destination, horizon_min=None, confirmed=False,
+    def start_monitoring(self, origin, destination, horizon_min=None, confirmation_token=None,
                          label=None, rank=1):
-        """Start watching a route, but ONLY after explicit confirmation.
+        """Start watching a route, but ONLY after the traveller has confirmed it.
 
-        Without ``confirmed=True`` this returns the plan and a request for confirmation and creates
-        nothing. A route estimate never starts monitoring on its own.
+        The model cannot authorise this. The first request returns the plan and a one-time code;
+        the traveller must echo that code in their own message, which the API records in the shared
+        :class:`ConfirmationLedger`. Only a code the *user* echoed, for this exact route, starts
+        monitoring. A route estimate never starts monitoring on its own, and the model's own words
+        (or a ``confirmed`` flag) are ignored entirely.
         """
         if self.journey_agent is None or not callable(
                 getattr(self.journey_agent, "register", None)):
@@ -790,14 +870,17 @@ class RouteService:
         }
         origin_place = computed["origin"]
         destination_place = computed["destination"]
-        if not confirmed:
+        fingerprint = "%s>%s#%d" % (origin_place["name"], destination_place["name"], chosen["rank"])
+        if not self.confirmations.is_confirmed(confirmation_token, fingerprint):
+            code = self.confirmations.issue(fingerprint)
             return _out("live",
-                        "%s to %s is about %s km, roughly %s min by route %d. Shall I start "
-                        "monitoring this journey? I won't start until you confirm."
+                        "%s to %s is about %s km, roughly %s min by route %d. To start watching it, "
+                        "reply with the code %s -- I can't begin monitoring until then."
                         % (origin_place["name"], destination_place["name"],
                            _num(chosen["summary"]["total_length_km"], 2),
-                           _num(chosen["summary"]["eta_min"]), chosen["rank"]),
+                           _num(chosen["summary"]["eta_min"]), chosen["rank"], code),
                         data={"monitoring_started": False, "requires_confirmation": True,
+                              "confirmation_code": code,
                               "origin": origin_place, "destination": destination_place,
                               "route": self._route_data(chosen)})
         try:
@@ -811,6 +894,8 @@ class RouteService:
             return _out("unavailable",
                         "I couldn't start monitoring that journey just now. Please try again.",
                         data={"monitoring_started": False})
+        # A code authorises exactly one journey: drop it so it cannot be replayed.
+        self.confirmations.consume(confirmation_token)
         return _out("live",
                     "Monitoring started: %s to %s, journey %s. I'll watch the route and tell you "
                     "about delays or a faster alternative."

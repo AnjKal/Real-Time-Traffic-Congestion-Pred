@@ -21,6 +21,7 @@ separate manual step, because the Bedrock account is not yet approved.
 
     python -m unittest test_interaction_agent_eval -v
 """
+import json
 import os
 import sys
 import unittest
@@ -35,8 +36,9 @@ import pandas as pd
 
 from webapp.interaction_agent import (InteractionAgent, InteractionConfig, LLMResponse,
                                       MockLLMProvider, ToolCall, build_default_registry)
-from webapp.interaction_agent.agent import _has_unsupported_claim
-from webapp.interaction_agent.llm import BedrockConverseProvider
+from webapp.interaction_agent.agent import (DIAGNOSTIC_PREFIX, _compact_for_prompt,
+                                            _has_unsupported_claim, _numeric_metric)
+from webapp.interaction_agent.llm import BedrockConverseProvider, route_arguments
 from webapp.interaction_agent.route_service import RouteService
 from webapp.journey_memory import iso, utc_now
 from webapp.osm_graph import SPOTS_PATH
@@ -110,6 +112,20 @@ JOURNEY = {
     "decision": {"journey_id": JOURNEY_ID, "action": "hold", "progress_pct": 40.0, "remaining_km": 8.1,
                  "eta_min": 29.7, "baseline_eta_min": 25.7, "eta_delta_min": 4.0,
                  "remaining_eta_min": 17.2, "confidence": "high", "updated_at": fresh(),
+                 "incidents_ahead": 0, "incident_ids": [],
+                 "tool_calls": [{"tool": "check_incidents_on_route", "ok": True,
+                                 "summary": "0 reported and 0 watched on the road ahead"}]},
+}
+
+# The same journey once it has finished: ``_journey_summary`` reads status/action "arrived" as
+# ``journey_state == "completed"``. A completed journey must not leak into a later route enquiry.
+COMPLETED_JOURNEY_ID = "jr-eval0002"
+COMPLETED_JOURNEY = {
+    "journey_id": COMPLETED_JOURNEY_ID, "label": "Airport run", "status": "arrived",
+    "total_length_km": 32.0, "updated_at": fresh(),
+    "decision": {"journey_id": COMPLETED_JOURNEY_ID, "action": "arrived", "progress_pct": 100.0,
+                 "remaining_km": 0.0, "eta_min": 0.0, "baseline_eta_min": 38.0, "eta_delta_min": -3.0,
+                 "remaining_eta_min": 0.0, "confidence": "high", "updated_at": fresh(),
                  "incidents_ahead": 0, "incident_ids": [],
                  "tool_calls": [{"tool": "check_incidents_on_route", "ok": True,
                                  "summary": "0 reported and 0 watched on the road ahead"}]},
@@ -456,29 +472,118 @@ class TestMonitoringGate(unittest.TestCase):
         self.service = make_service(self.sources, journey_agent=self.journey_agent)
         self.registry = build_default_registry(self.sources, route_service=self.service)
 
+    @staticmethod
+    def _issued_code(provider):
+        """The one-time confirmation code the monitoring tool returned to the model, if any."""
+        for message in provider.tool_results():
+            code = (message.get("result") or {}).get("data", {}).get("confirmation_code")
+            if code:
+                return code
+        return None
+
     def test_monitoring_requires_confirmation_before_creating_anything(self):
         result = self.registry.call("start_journey_monitoring",
                                     {"origin": RVC, "destination": SILK_BOARD})
         self.assertEqual(result["availability"], "live")
         self.assertFalse(result["data"]["monitoring_started"])
         self.assertTrue(result["data"]["requires_confirmation"])
-        self.assertIn("confirm", result["headline"].lower())
+        self.assertTrue(result["data"]["confirmation_code"].startswith("CFM-"),
+                        "the plan must carry a one-time confirmation code")
+        self.assertIn(result["data"]["confirmation_code"], result["headline"])
+        self.assertIn("reply with the code", result["headline"].lower())
         self.assertEqual(self.journey_agent.registered, [])
 
-    def test_confirmed_monitoring_registers_into_the_journey_agent(self):
-        result = self.registry.call("start_journey_monitoring",
-                                    {"origin": RVC, "destination": SILK_BOARD, "confirmed": True})
-        self.assertTrue(result["data"]["monitoring_started"])
+    def test_monitoring_registers_only_after_the_user_echoes_the_code(self):
+        first = self.registry.call("start_journey_monitoring",
+                                   {"origin": RVC, "destination": SILK_BOARD})
+        code = first["data"]["confirmation_code"]
+        self.assertEqual(self.journey_agent.registered, [])
+
+        # The traveller echoes the code in their OWN message: this is the only thing that
+        # authorises monitoring. It is recorded by the API boundary, never by model output.
+        self.assertEqual(self.service.confirmations.confirm_from_message("please start %s" % code),
+                         [code])
+        second = self.registry.call("start_journey_monitoring",
+                                    {"origin": RVC, "destination": SILK_BOARD,
+                                     "confirmation_token": code})
+        self.assertTrue(second["data"]["monitoring_started"])
         self.assertEqual(len(self.journey_agent.registered), 1)
-        self.assertEqual(result["data"]["journey_id"], JOURNEY_ID)
+        self.assertEqual(second["data"]["journey_id"], JOURNEY_ID)
         self.assertIn(RVC, self.journey_agent.registered[0]["label"])
+
+    def test_the_model_cannot_confirm_by_passing_back_the_code_it_was_shown(self):
+        # The model can see the code in the tool result, so it may try to authorise monitoring
+        # itself by passing that code straight back. Without a user message echoing it, the code
+        # is not confirmed and monitoring must NOT start.
+        first = self.registry.call("start_journey_monitoring",
+                                   {"origin": RVC, "destination": SILK_BOARD})
+        code = first["data"]["confirmation_code"]
+        attempt = self.registry.call("start_journey_monitoring",
+                                     {"origin": RVC, "destination": SILK_BOARD,
+                                      "confirmation_token": code})
+        self.assertFalse(attempt["data"]["monitoring_started"])
+        self.assertTrue(attempt["data"]["requires_confirmation"])
+        self.assertEqual(self.journey_agent.registered, [])
+
+    def test_a_confirmed_code_cannot_start_a_second_journey(self):
+        first = self.registry.call("start_journey_monitoring",
+                                   {"origin": RVC, "destination": SILK_BOARD})
+        code = first["data"]["confirmation_code"]
+        self.service.confirmations.confirm_from_message(code)
+        self.registry.call("start_journey_monitoring",
+                           {"origin": RVC, "destination": SILK_BOARD, "confirmation_token": code})
+        self.assertEqual(len(self.journey_agent.registered), 1)
+        # Replaying the same code must not register the journey a second time.
+        replay = self.registry.call("start_journey_monitoring",
+                                    {"origin": RVC, "destination": SILK_BOARD,
+                                     "confirmation_token": code})
+        self.assertFalse(replay["data"]["monitoring_started"])
+        self.assertEqual(len(self.journey_agent.registered), 1)
 
     def test_monitoring_unavailable_without_a_journey_agent(self):
         service = make_service(self.sources, journey_agent=None)
         result = build_default_registry(self.sources, route_service=service).call(
-            "start_journey_monitoring", {"origin": RVC, "destination": SILK_BOARD, "confirmed": True})
+            "start_journey_monitoring", {"origin": RVC, "destination": SILK_BOARD})
         self.assertEqual(result["availability"], "unavailable")
         self.assertFalse(result["data"]["monitoring_started"])
+
+    def test_agent_cannot_start_monitoring_on_its_own(self):
+        # The gate is server-side: a model tool call that carries no traveller-echoed code only
+        # produces a plan and registers nothing. The prompt cannot bypass the tool, so this is the
+        # real guarantee.
+        provider = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(tool_calls=[ToolCall("start_journey_monitoring",
+                                             {"origin": RVC, "destination": SILK_BOARD}, "c1")]),
+            LLMResponse(text="Shall I start monitoring this journey? Reply with the code to begin."),
+        ])
+        agent = make_agent(self.sources, self.service, provider=provider)
+        reply = agent.answer("Start monitoring RV College to Silk Board")
+        self.assertEqual(self.journey_agent.registered, [])
+        self.assertIn("start_journey_monitoring", [call.name for call in reply.tool_calls])
+
+    def test_agent_starts_monitoring_only_after_the_traveller_echoes_the_code(self):
+        plan = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(tool_calls=[ToolCall("start_journey_monitoring",
+                                             {"origin": RVC, "destination": SILK_BOARD}, "c1")]),
+            LLMResponse(text="Reply with the code to start watching RV College to Silk Board."),
+        ])
+        make_agent(self.sources, self.service, provider=plan).answer(
+            "Start monitoring RV College to Silk Board")
+        self.assertEqual(self.journey_agent.registered, [])
+        code = self._issued_code(plan)
+        self.assertTrue(code and code.startswith("CFM-"), "the tool must issue a one-time code")
+
+        # The traveller echoes the code; only now can the model's next call register the journey.
+        self.service.confirmations.confirm_from_message("go ahead " + code)
+        start = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(tool_calls=[ToolCall("start_journey_monitoring",
+                                             {"origin": RVC, "destination": SILK_BOARD,
+                                              "confirmation_token": code}, "c1")]),
+            LLMResponse(text="Monitoring started for RV College to Silk Board."),
+        ])
+        make_agent(self.sources, self.service, provider=start).answer("go ahead " + code)
+        self.assertEqual(len(self.journey_agent.registered), 1)
+        self.assertIn(RVC, self.journey_agent.registered[0]["label"])
 
 
 # --------------------------------------------------------------------------- 6. grounding
@@ -728,7 +833,156 @@ class TestUnavailableData(unittest.TestCase):
         self.assertIn("python -m webapp.osm_graph", result["headline"])
 
 
-# --------------------------------------------------------------------------- 10. capability surface
+# --------------------------------------------------------------------------- 10. selected journey
+
+class TestSelectedJourneyContext(unittest.TestCase):
+    """The journey selected on the dashboard must define 'my journey' for the turn."""
+
+    def setUp(self):
+        self.sources = EvalSources(health=HEALTH_READY, journeys=[JOURNEY])
+        self.service = make_service(self.sources)
+
+    def test_selected_journey_is_read_for_a_journey_question(self):
+        agent = make_agent(self.sources, self.service)
+        reply = agent.answer("What is the status of my journey?", journey_id=JOURNEY_ID)
+        names = [call.name for call in reply.tool_calls]
+        self.assertIn("get_journey", names)
+        self.assertNotIn("get_journeys", names)     # the selection resolves the ambiguity
+        used = next(call for call in reply.tool_calls if call.name == "get_journey")
+        self.assertEqual(used.arguments.get("journey_id"), JOURNEY_ID)
+        self.assertIn("Home to Office", reply.text)
+
+    def test_explicit_route_takes_priority_over_the_selection(self):
+        agent = make_agent(self.sources, self.service)
+        reply = agent.answer("How long from RV College of Engineering to Silk Board Junction?",
+                             journey_id=JOURNEY_ID)
+        names = [call.name for call in reply.tool_calls]
+        self.assertIn("plan_route", names)
+        self.assertNotIn("get_journey", names)      # the selection was NOT injected
+        self.assertNotIn("get_journeys", names)
+
+    def test_selection_reaches_a_model_driven_provider_as_context_and_evidence(self):
+        provider = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(text="Your Home to Office journey is active.")])
+        reply = make_agent(self.sources, self.service, provider=provider).answer(
+            "How is it going?", journey_id=JOURNEY_ID)
+        # The model was told about the selection and handed its fresh evidence.
+        self.assertEqual(provider.calls[0]["context"].get("selected_journey_id"), JOURNEY_ID)
+        seen = {(message["name"], message["result"].get("availability"))
+                for message in provider.tool_results()}
+        self.assertIn(("get_journey", "live"), seen)
+        self.assertEqual(reply.text, "Your Home to Office journey is active.")
+
+    def test_a_stale_selection_is_ignored_when_the_message_names_its_own_journey(self):
+        agent = make_agent(self.sources, self.service)
+        reply = agent.answer("What about jr-deadbeef99?", journey_id=JOURNEY_ID)
+        used = [call for call in reply.tool_calls if call.name == "get_journey"]
+        self.assertTrue(used)
+        self.assertEqual(used[0].arguments.get("journey_id"), "jr-deadbeef99")
+
+    def test_one_chat_switches_topics_without_leaking_the_selected_journey(self):
+        monitored = dict(JOURNEY, label="Kengeri to RV College",
+                         origin="Kengeri", destination="RV College")
+        areas = [feature_area(area=str(area), level="heavy")
+                 for area in SPOTS["area"].dropna().unique()]
+        sources = EvalSources(features=feature_snapshot(areas), journeys=[monitored],
+                              health=HEALTH_READY)
+        service = make_service(sources)
+        agent = make_agent(sources, service)
+        session = agent.new_session()
+
+        journey_eta = agent.answer("What is my ETA?", session_id=session,
+                                   journey_id=JOURNEY_ID)
+        self.assertIn("get_journey", [call.name for call in journey_eta.tool_calls])
+        self.assertIn("Kengeri to RV College", journey_eta.text)
+
+        hebbal = agent.answer("What is the traffic at Hebbal?", session_id=session,
+                              journey_id=JOURNEY_ID)
+        self.assertIn("get_location_traffic", [call.name for call in hebbal.tool_calls])
+        self.assertNotIn("get_journey", [call.name for call in hebbal.tool_calls])
+        self.assertIn("Hebbal", hebbal.text)
+
+        new_route = agent.answer(
+            "Estimate a route from Silk Board Junction to Jayanagar.",
+            session_id=session, journey_id=JOURNEY_ID)
+        self.assertIn("plan_route", [call.name for call in new_route.tool_calls])
+        self.assertNotIn("start_journey_monitoring",
+                         [call.name for call in new_route.tool_calls])
+
+        status = agent.answer("Is the traffic monitoring system running?",
+                              session_id=session, journey_id=JOURNEY_ID)
+        self.assertIn("get_system_status", [call.name for call in status.tool_calls])
+        self.assertNotIn("get_journey", [call.name for call in status.tool_calls])
+
+        returned = agent.answer("In my monitored journey, what is my ETA?",
+                                session_id=session, journey_id=JOURNEY_ID)
+        self.assertIn("get_journey", [call.name for call in returned.tool_calls])
+        self.assertIn("Kengeri to RV College", returned.text)
+        self.assertNotIn("Silk Board Junction to Jayanagar", returned.text)
+        self.assertEqual(agent.memory.get_context(session).get("selected_journey_id"),
+                         JOURNEY_ID)
+
+    def test_completed_selected_journey_does_not_override_a_location_question(self):
+        areas = [feature_area(area=str(area), level="moderate")
+                 for area in SPOTS["area"].dropna().unique()]
+        sources = EvalSources(features=feature_snapshot(areas),
+                              journeys=[COMPLETED_JOURNEY], health=HEALTH_READY)
+        service = make_service(sources)
+        reply = make_agent(sources, service).answer(
+            "How is traffic near Hebbal?", journey_id=COMPLETED_JOURNEY_ID)
+        self.assertIn("get_location_traffic", [call.name for call in reply.tool_calls])
+        self.assertNotIn("get_journey", [call.name for call in reply.tool_calls])
+        self.assertNotIn("Airport run", reply.text)
+
+    def test_bedrock_location_turn_is_not_seeded_with_selected_journey_context(self):
+        areas = [feature_area(area=str(area), level="heavy")
+                 for area in SPOTS["area"].dropna().unique()]
+        sources = EvalSources(features=feature_snapshot(areas), journeys=[JOURNEY],
+                              health=HEALTH_READY)
+        provider = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(tool_calls=[ToolCall(
+                name="get_location_traffic", arguments={"place": "Hebbal"}, id="location")]),
+            LLMResponse(text="Traffic around Hebbal is heavy."),
+        ])
+        reply = make_agent(sources, make_service(sources), provider=provider).answer(
+            "What is the traffic at Hebbal?", journey_id=JOURNEY_ID)
+        self.assertEqual([call.name for call in reply.tool_calls], ["get_location_traffic"])
+        self.assertNotIn("selected_journey_id", provider.calls[0]["context"] or {})
+        self.assertIn("Hebbal", reply.text)
+
+    def test_grounding_retry_retrieves_the_missing_location_evidence(self):
+        areas = [feature_area(area=str(area), level="heavy")
+                 for area in SPOTS["area"].dropna().unique()]
+        sources = EvalSources(features=feature_snapshot(areas), journeys=[JOURNEY],
+                              health=HEALTH_READY)
+        provider = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(text="Traffic at Hebbal is heavy."),
+            LLMResponse(tool_calls=[ToolCall(
+                name="get_location_traffic", arguments={"place": "Hebbal"}, id="location")]),
+            LLMResponse(text="Traffic around Hebbal is heavy."),
+        ])
+        reply = make_agent(sources, make_service(sources), provider=provider).answer(
+            "What is the traffic at Hebbal?", journey_id=JOURNEY_ID)
+        self.assertEqual(len(provider.calls), 3)
+        self.assertEqual([call.name for call in reply.tool_calls], ["get_location_traffic"])
+        self.assertIn("Hebbal", reply.text)
+        self.assertNotIn("journey", reply.text.lower())
+
+    def test_location_fallback_never_returns_an_unrelated_journey_result(self):
+        sources = EvalSources(journeys=[JOURNEY], health=HEALTH_READY)
+        provider = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(tool_calls=[ToolCall(
+                name="get_journey", arguments={"journey_id": JOURNEY_ID}, id="journey")]),
+            LLMResponse(text="Your journey has 17 minutes remaining."),
+            LLMResponse(text="Your journey still has 17 minutes remaining."),
+        ])
+        reply = make_agent(sources, make_service(sources), provider=provider).answer(
+            "What is the traffic at Hebbal?", journey_id=JOURNEY_ID)
+        self.assertIn("traffic evidence", reply.text.lower())
+        self.assertNotIn("journey", reply.text.lower())
+
+
+# --------------------------------------------------------------------------- 11. capability surface
 
 class TestCapabilitySurface(unittest.TestCase):
     def test_registry_exposes_every_capability_as_a_bedrock_toolspec(self):
