@@ -1,18 +1,11 @@
 """Read-only tools for the User Interaction Agent.
 
-Every tool answers a question from data the other two agents have ALREADY published. Nothing here
-re-derives congestion, re-runs routing or runs the model: the interaction agent is a consumer, so it
-reads the same files the web app serves and nothing else --
-
-  * ``data/live/incidents.json``       written by the incident monitoring agent
-  * ``data/live/features.json``        written by the feature aggregator
-  * ``data/live/journey_state.json``   written by the journey intelligence agent
-  * ``data/live/journey_switches.json`` the journey agent's switch ledger
-  * ``<model service>/health``          the running prediction system
-
-Journeys are read through the existing ``webapp.journey_memory.JourneyMemory`` so the on-disk
-schema is not duplicated here. The model service is the one thing that is a separate process, so
-its health is the only HTTP call (the same call the web app already makes).
+Traffic reads go through :class:`LiveDataSources`, which selects Kafka, explicitly enabled
+snapshot/HTTP fallback, or the existing snapshot mode. Journeys and switch history are read through
+the existing ``webapp.journey_memory.JourneyMemory`` because the Kafka journey topic does not yet
+publish those fields. Route tools use the local road graph and geographical resources in
+``RouteService``; Kafka supplies their traffic predictions and observations when configured.
+The model service ``/health`` endpoint remains an HTTP operational-readiness check.
 
 Each tool returns a structured result and NEVER raises. A missing file, an empty list, stale data
 or an unreachable service all come back as an explicit ``availability`` value, so the agent can say
@@ -97,7 +90,8 @@ class LiveDataSources:
 
     def __init__(self, live_dir=DEFAULT_LIVE_DIR, model_service_url="http://127.0.0.1:8001",
                  timeout=10.0, stale_after_min=10.0, health_fetcher=None, forecast_fetcher=None,
-                 graph_provider=None, spots_provider=None):
+                 graph_provider=None, spots_provider=None, data_source_mode="snapshot",
+                 kafka_bootstrap_servers=None, kafka_snapshot_fallback=False, kafka_data=None):
         self.live_dir = live_dir
         self.incidents_path = os.path.join(live_dir, "incidents.json")
         self.features_path = os.path.join(live_dir, "features.json")
@@ -106,10 +100,17 @@ class LiveDataSources:
         self.model_service_url = (model_service_url or "").rstrip("/")
         self.timeout = timeout
         self.stale_after_min = stale_after_min
+        self.data_source_mode = data_source_mode
+        self.kafka_bootstrap_servers = (kafka_bootstrap_servers or "").strip()
+        self.kafka_snapshot_fallback = bool(kafka_snapshot_fallback)
         self._health_fetcher = health_fetcher or self._fetch_health
         self._forecast_fetcher = forecast_fetcher or self._fetch_forecast
         self._graph_provider = graph_provider
         self._spots_provider = spots_provider
+        self.kafka_data = kafka_data
+        if self.data_source_mode != "snapshot" and self.kafka_data is None:
+            from webapp.interaction_agent.kafka_data import KafkaInteractionData
+            self.kafka_data = KafkaInteractionData(self.kafka_bootstrap_servers)
 
     @classmethod
     def from_config(cls, config=None, graph_provider=None, spots_provider=None):
@@ -118,21 +119,40 @@ class LiveDataSources:
             config = InteractionConfig.from_env()
         return cls(model_service_url=config.model_service_url, timeout=config.request_timeout_s,
                    stale_after_min=config.stale_after_min,
+                   data_source_mode=config.data_source_mode,
+                   kafka_bootstrap_servers=config.kafka_bootstrap_servers,
+                   kafka_snapshot_fallback=config.kafka_snapshot_fallback,
                    graph_provider=graph_provider, spots_provider=spots_provider)
 
     # -- sources ---------------------------------------------------------------
     def incidents(self):
-        return _read_json(self.incidents_path)
+        if self.data_source_mode != "snapshot":
+            snapshot = self.kafka_data.incidents()
+            if snapshot is not None:
+                return snapshot
+            if not self._may_fallback_to_snapshot():
+                return None
+        snapshot = _read_json(self.incidents_path)
+        return self._with_provenance(snapshot, "snapshot" if self.data_source_mode == "snapshot"
+                                     else "snapshot_fallback")
 
     def features(self):
-        return _read_json(self.features_path)
+        if self.data_source_mode != "snapshot":
+            snapshot = self.kafka_data.features()
+            if snapshot is not None:
+                return snapshot
+            if not self._may_fallback_to_snapshot():
+                return None
+        snapshot = _read_json(self.features_path)
+        return self._with_provenance(snapshot, "snapshot" if self.data_source_mode == "snapshot"
+                                     else "snapshot_fallback")
 
     def journeys(self):
         memory = JourneyMemory(state_path=self.state_path, switch_log_path=self.switch_path)
         journeys = memory.all_journeys()
         for journey in journeys:
             journey["decision"] = memory.last_decision(journey.get("journey_id"))
-        return journeys
+        return self._merge_kafka_journey_decisions(journeys)
 
     def journey(self, journey_id):
         memory = JourneyMemory(state_path=self.state_path, switch_log_path=self.switch_path)
@@ -140,7 +160,8 @@ class LiveDataSources:
         if journey is None:
             return None
         journey["decision"] = memory.last_decision(journey_id)
-        return journey
+        merged = self._merge_kafka_journey_decisions([journey])
+        return merged[0] if merged else None
 
     def switches(self, journey_id=None):
         memory = JourneyMemory(state_path=self.state_path, switch_log_path=self.switch_path)
@@ -167,6 +188,60 @@ class LiveDataSources:
         except Exception:
             return None
 
+    def _may_fallback_to_snapshot(self):
+        return (self.data_source_mode == "kafka_preferred"
+                and self.kafka_snapshot_fallback)
+
+    @staticmethod
+    def _with_provenance(value, provenance):
+        if not isinstance(value, dict):
+            return value
+        result = dict(value)
+        result["_data_source"] = provenance
+        return result
+
+    def _merge_kafka_journey_decisions(self, journeys):
+        if self.data_source_mode == "snapshot" or self.kafka_data is None:
+            return journeys
+        decisions, tombstones, cache_seen = self.kafka_data.journey_decisions()
+        for journey in journeys:
+            journey_id = str(journey.get("journey_id") or "")
+            if journey_id in tombstones:
+                journey["decision"] = None
+                journey["_decision_source"] = "kafka_tombstone"
+            elif journey_id in decisions:
+                journey["decision"] = decisions[journey_id]
+                journey["_decision_source"] = "kafka"
+            elif (self.data_source_mode == "kafka_only"
+                  or not self._may_fallback_to_snapshot()):
+                journey["decision"] = None
+                journey["_decision_source"] = "kafka_unavailable"
+            elif self._may_fallback_to_snapshot():
+                journey["_decision_source"] = "snapshot_fallback"
+            elif cache_seen:
+                journey["decision"] = None
+                journey["_decision_source"] = "kafka_missing"
+        return journeys
+
+    def start(self):
+        if self.kafka_data is not None:
+            return self.kafka_data.start()
+        return False
+
+    def stop(self):
+        if self.kafka_data is not None:
+            self.kafka_data.stop()
+
+    def kafka_status(self):
+        if self.kafka_data is None:
+            return {"mode": self.data_source_mode, "configured": False, "connected": False,
+                    "subscribed_topics": [], "cache_ready": {}, "topics": {},
+                    "data_provenance": "snapshot"}
+        status = self.kafka_data.status(self.stale_after_min)
+        status["mode"] = self.data_source_mode
+        status["snapshot_fallback_enabled"] = self.kafka_snapshot_fallback
+        return status
+
     def source_available(self, path):
         return os.path.exists(path)
 
@@ -179,10 +254,18 @@ class LiveDataSources:
     # -- routing support (used by RouteService; all lazy, none touched until a route tool runs) --
     def forecast(self, horizon_min=None):
         """The model service ``/forecast`` body, or None when it cannot be reached."""
+        if self.data_source_mode != "snapshot":
+            result = self.kafka_data.forecast(horizon_min)
+            if result is not None:
+                return result
+            if not self._may_fallback_to_snapshot():
+                return None
         try:
-            return self._forecast_fetcher(horizon_min)
+            result = self._forecast_fetcher(horizon_min)
         except Exception:
             return None
+        provenance = ("http_fallback" if self.data_source_mode != "snapshot" else "http")
+        return self._with_provenance(result, provenance)
 
     def _fetch_forecast(self, horizon_min=None):
         import requests
@@ -191,6 +274,22 @@ class LiveDataSources:
                                 timeout=self.timeout)
         response.raise_for_status()
         return response.json()
+
+    def horizons(self):
+        if self.data_source_mode != "snapshot":
+            horizons = self.kafka_data.horizons()
+            if horizons:
+                return horizons
+            if not self._may_fallback_to_snapshot():
+                return []
+        health = self.system_health()
+        return [int(value) for value in (health or {}).get("horizons_min", [])
+                if str(value).isdigit()]
+
+    def kafka_free_flow_by_junction(self):
+        if self.data_source_mode == "snapshot" or self.kafka_data is None:
+            return None
+        return self.kafka_data.free_flow_by_junction()
 
     def graph(self):
         if self._graph_provider is not None:
@@ -239,6 +338,7 @@ def get_incidents(sources):
             "age_min": age, "model_mode": snapshot.get("model_mode"),
             "sensor_coverage_pct": snapshot.get("sensor_coverage_pct"),
             "scope": "citywide",
+            "data_provenance": snapshot.get("_data_source"),
             "event_count": len(events), "active_count": counts.get("active", 0),
             "status_counts": counts, "resolved_count": len(resolved),
             "events": [_incident_data(event) for event in events]}
@@ -328,6 +428,7 @@ def get_congestion_summary(sources):
         }
     data = {"scope": "area", "poll_id": snapshot.get("poll_id"),
             "made_at": snapshot.get("made_at"), "age_min": age,
+            "data_provenance": snapshot.get("_data_source"),
             "sensor_coverage_pct": snapshot.get("sensor_coverage_pct"),
             "step_minutes": snapshot.get("step_minutes"), "data_age_min": snapshot.get("data_age_min"),
             "forecast_context": forecast_context,
@@ -391,7 +492,12 @@ def get_journeys(sources):
     headline = "You have %d journey(s) being watched." % len(summaries)
     details = [_journey_line(summary) for summary in summaries[:5]]
     return _result("get_journeys", "stale" if stale else "live", headline, details,
-                   {"journey_count": len(summaries), "journeys": summaries})
+                   {"journey_count": len(summaries), "journeys": summaries,
+                    "data_provenance": {
+                        "journeys": "journey_memory",
+                        "decisions": ("kafka" if any(
+                            item.get("decision_source") == "kafka" for item in summaries)
+                            else "journey_memory")}})
 
 
 def get_journey(sources, journey_id):
@@ -411,7 +517,10 @@ def get_journey(sources, journey_id):
     summary = _journey_summary(journey, sources.stale_after_min)
     return _result("get_journey", "stale" if summary["stale"] else "live",
                    "Here is the latest on journey %s." % (summary["label"] or summary["journey_id"]),
-                   [_journey_line(summary)], {"journey": summary})
+                   [_journey_line(summary)], {"journey": summary,
+                                              "data_provenance": {
+                                                  "journey": "journey_memory",
+                                                  "decision": summary["decision_source"]}})
 
 
 def _alternative_state(journey_state, decision, alternative):
@@ -504,6 +613,7 @@ def _journey_summary(journey, stale_after_min):
     ] if isinstance(trace, list) else []
     return {
         "journey_id": journey.get("journey_id"),
+        "decision_source": journey.get("_decision_source", "snapshot"),
         "label": journey.get("label"),
         "origin": journey.get("origin") or journey.get("origin_name"),
         "destination": journey.get("destination") or journey.get("destination_name"),
@@ -618,6 +728,7 @@ def get_route_recommendations(sources):
             "rationale": summary["rationale"], "evidence": summary["evidence"],
             "evaluation": summary["evaluation"], "alternative": summary["alternative"],
             "alternative_state": summary["alternative_state"],
+            "decision_source": summary["decision_source"],
             "updated_at": summary["updated_at"],
         })
         if summary["stale"]:
@@ -656,7 +767,9 @@ def get_route_recommendations(sources):
         return _result("get_route_recommendations", "missing",
                        "Journey data has not been published yet.",
                        data={"recommendations": [], "recent_switches": recent_switches,
-                             "switch_count": len(switch_rows)})
+                             "switch_count": len(switch_rows),
+                             "data_provenance": {"journeys": "journey_memory",
+                                                 "switches": "journey_memory"}})
     if not journeys and state == "unavailable":
         return _result("get_route_recommendations", "unavailable",
                        "Journey data is present but unavailable because its snapshot is invalid.",
@@ -690,7 +803,13 @@ def get_route_recommendations(sources):
                    details, {"recommendations": recommendations,
                              "decisions": decision_summaries,
                              "recent_switches": recent_switches,
-                             "switch_count": len(switch_rows)})
+                             "switch_count": len(switch_rows),
+                             "data_provenance": {
+                                 "journeys": "journey_memory",
+                                 "decisions": ("kafka" if any(
+                                     item.get("decision_source") == "kafka"
+                                     for item in decision_summaries) else "journey_memory"),
+                                 "switches": "journey_memory"}})
 
 
 def _recommendation_line(item):
@@ -705,8 +824,13 @@ def _recommendation_line(item):
 
 def get_system_status(sources):
     health = sources.system_health()
+    kafka_reader = getattr(sources, "kafka_status", None)
+    kafka_status = kafka_reader() if callable(kafka_reader) else None
     data = {"model_service_url": sources.model_service_url,
             "scope": "prediction_system",
+            "data_source_mode": getattr(sources, "data_source_mode", "snapshot"),
+            "data_provenance": "http_health",
+            "kafka": kafka_status,
             "incidents_published": sources.source_available(sources.incidents_path),
             "features_published": sources.source_available(sources.features_path)}
     if health is None:

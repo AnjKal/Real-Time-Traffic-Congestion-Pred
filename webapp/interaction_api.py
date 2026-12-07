@@ -117,6 +117,12 @@ class InteractionServices:
                 resource.connect()
             except Exception:                                     # noqa: BLE001 - must not be fatal
                 LOG.exception("interaction %s failed to open", name)
+        source_start = getattr(self.sources, "start", None)
+        if callable(source_start):
+            try:
+                source_start()
+            except Exception:
+                LOG.exception("interaction Kafka data source failed to start")
         try:
             self.runtime.start()
         except Exception:                                         # noqa: BLE001 - must not be fatal
@@ -129,6 +135,12 @@ class InteractionServices:
             self.runtime.stop()
         except Exception:                                         # noqa: BLE001 - must not be fatal
             LOG.exception("interaction notification runtime failed to stop")
+        source_stop = getattr(self.sources, "stop", None)
+        if callable(source_stop):
+            try:
+                source_stop()
+            except Exception:
+                LOG.exception("interaction Kafka data source failed to stop")
         for name, resource in (("memory", self.memory), ("store", self.store),
                                ("guard", self.guard)):
             try:
@@ -434,7 +446,19 @@ def _data_sources(sources) -> Dict[str, Any]:
         except Exception:                                         # noqa: BLE001 - report as absent
             return False
 
+    kafka_reader = getattr(sources, "kafka_status", None)
+    try:
+        kafka_status = kafka_reader() if callable(kafka_reader) else {
+            "mode": "snapshot", "configured": False, "connected": False,
+            "subscribed_topics": [], "cache_ready": {}, "topics": {},
+            "data_provenance": "snapshot"}
+    except Exception as exc:
+        LOG.exception("could not read Interaction Agent Kafka diagnostics")
+        kafka_status = {"mode": getattr(sources, "data_source_mode", "snapshot"),
+                        "connected": False, "error": str(exc)}
     return {"model_service_url": getattr(sources, "model_service_url", None),
+            "mode": getattr(sources, "data_source_mode", "snapshot"),
+            "kafka": kafka_status,
             "incidents_published": exists("incidents_path"),
             "features_published": exists("features_path"),
             "journeys_published": exists("state_path")}

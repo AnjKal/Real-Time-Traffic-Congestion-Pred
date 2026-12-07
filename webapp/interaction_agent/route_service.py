@@ -6,9 +6,10 @@ dashboard. It does not re-implement anything: it reuses
   * ``webapp.routing``                for candidate paths, colouring and scoring,
   * ``webapp.live_readings``          for the latest TomTom free-flow speed per junction,
   * ``webapp.osm_graph``              for the cached road network,
-  * the model service ``/forecast``   for DCRNN predictions (the same call the web app makes),
+  * :class:`LiveDataSources`           for Kafka-backed traffic, or its explicitly configured
+                                      snapshot/HTTP fallback,
   * ``data/live/features.json``       (feature aggregator) and ``data/live/incidents.json``
-                                      (incident monitoring agent) for area traffic and incidents,
+                                      (incident monitoring agent) in snapshot mode,
   * ``JourneyAgent.register``         for confirmation-gated journey monitoring.
 
 Every provider is injectable and resolved lazily, so constructing a service (and building the tool
@@ -26,6 +27,7 @@ import re
 import secrets
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from webapp import routing
@@ -171,6 +173,7 @@ class RouteService:
         self.confirmations = confirmations if confirmations is not None else ConfirmationLedger()
         self._entries = None
         self._spot_index = None
+        self._last_free_flow_source = "snapshot"
 
     @classmethod
     def from_sources(cls, sources, journey_agent=None, confirmations=None):
@@ -210,7 +213,34 @@ class RouteService:
                 return None
         except Exception:
             return None
-        return payload if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return None
+        if self._is_stale_payload(payload):
+            payload = dict(payload)
+            payload["_stale"] = True
+        return payload
+
+    def _is_stale_payload(self, payload):
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("_stale"):
+            return True
+        stamp = payload.get("made_at") or payload.get("timestamp")
+        if not stamp:
+            return (getattr(self.sources, "data_source_mode", "snapshot")
+                    in ("kafka_only", "kafka_preferred"))
+        try:
+            text = str(stamp)
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            moment = datetime.fromisoformat(text)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            age = max(0.0, (datetime.now(timezone.utc) -
+                           moment.astimezone(timezone.utc)).total_seconds() / 60.0)
+        except (TypeError, ValueError):
+            return True
+        return age > float(getattr(self.sources, "stale_after_min", 10.0))
 
     def incidents(self):
         provider = self._incidents_provider
@@ -245,7 +275,40 @@ class RouteService:
         except Exception:
             return None
 
+    def _available_horizons(self):
+        reader = getattr(self.sources, "horizons", None)
+        if callable(reader):
+            try:
+                return list(reader() or [])
+            except Exception:
+                return []
+        if getattr(self.sources, "data_source_mode", "snapshot") != "snapshot":
+            return []
+        health = self.health()
+        return [int(value) for value in (health or {}).get("horizons_min", [])
+                if str(value).isdigit()]
+
     def free_flow(self):
+        source_mode = getattr(self.sources, "data_source_mode", "snapshot")
+        if source_mode != "snapshot":
+            provider = getattr(self.sources, "kafka_free_flow_by_junction", None)
+            payload = provider() if callable(provider) else None
+            if payload is not None:
+                self._last_free_flow_source = "kafka"
+                if isinstance(payload, tuple) and len(payload) == 2:
+                    if self._is_stale_payload({"timestamp": payload[1],
+                                               "_data_source": "kafka"}):
+                        self._last_free_flow_source = "kafka_stale"
+                        return {}, payload[1]
+                    return (payload[0] or {}), payload[1]
+                return (payload or {}), None
+            if source_mode == "kafka_only" or not getattr(
+                    self.sources, "kafka_snapshot_fallback", False):
+                self._last_free_flow_source = "kafka_unavailable"
+                return {}, None
+            self._last_free_flow_source = "snapshot_fallback"
+        else:
+            self._last_free_flow_source = "snapshot"
         provider = self._free_flow_provider
         if provider is None:
             from webapp import live_readings
@@ -336,7 +399,8 @@ class RouteService:
         forecast = self.forecast(horizon_min)
         free_flow, free_flow_as_of = self.free_flow()
         nodes = None
-        if isinstance(forecast, dict) and isinstance(forecast.get("nodes"), list) and forecast["nodes"]:
+        if (isinstance(forecast, dict) and not self._is_stale_payload(forecast)
+                and isinstance(forecast.get("nodes"), list) and forecast["nodes"]):
             nodes = forecast["nodes"]
         routes = []
         for edges in candidates:
@@ -344,21 +408,33 @@ class RouteService:
         routes.sort(key=lambda item: item["summary"]["eta_min"])
         for rank, route in enumerate(routes, start=1):
             route["rank"] = rank
-        self._add_incidents(routes)
+        incident_snapshot = self.incidents()
+        self._add_incidents(routes, incident_snapshot)
         self._add_comparison(routes)
         basis = "traffic_aware" if nodes is not None else "free_flow"
         meta = {
             "basis": basis,
             "free_flow_as_of": free_flow_as_of,
+            "data_provenance": {
+                "forecast": (forecast or {}).get("_data_source") if isinstance(forecast, dict)
+                else None,
+                "incidents": (incident_snapshot.get("_data_source")
+                              if isinstance(incident_snapshot, dict) else None),
+                "free_flow": self._last_free_flow_source,
+            },
             "forecast": None if not isinstance(forecast, dict) else {
-                "available": True, "horizon_min": forecast.get("horizon_min"),
+                "available": not self._is_stale_payload(forecast),
+                "stale": self._is_stale_payload(forecast),
+                "horizon_min": forecast.get("horizon_min"),
                 "mode": forecast.get("mode"), "forecast_for": forecast.get("forecast_for"),
                 "sensor_coverage_pct": forecast.get("sensor_coverage_pct"),
                 "warmup_steps": forecast.get("warmup_steps"),
                 "data_age_min": forecast.get("data_age_min"),
                 "warning": forecast.get("warning") or forecast.get("warmup_warning")},
-            "forecast_unavailable_reason": (None if nodes is not None else
-                                            "the prediction service did not return a forecast"),
+            "forecast_unavailable_reason": (
+                None if nodes is not None else
+                "the latest forecast is stale" if self._is_stale_payload(forecast) else
+                "the prediction service did not return a forecast"),
             "route_count": len(routes),
         }
         return {"ok": True, "origin": origin_place, "destination": destination_place,
@@ -436,10 +512,18 @@ class RouteService:
         coverage = _num(100.0 * scored_m / max(total_m, 1.0))
         return eta_min, coverage, junction_ids, corridor
 
-    def _add_incidents(self, routes):
-        snapshot = self.incidents()
+    def _add_incidents(self, routes, snapshot=None):
+        if snapshot is None:
+            snapshot = self.incidents()
+        legacy_empty_is_known = (
+            getattr(self.sources, "data_source_mode", "snapshot") == "snapshot"
+            and snapshot is None)
+        if legacy_empty_is_known:
+            snapshot = {"active_events": []}
+        available = (legacy_empty_is_known
+                     or isinstance(snapshot, dict) and not self._is_stale_payload(snapshot))
         events = []
-        if isinstance(snapshot, dict):
+        if available:
             events = [event for event in (snapshot.get("active_events") or [])
                       if isinstance(event, dict)]
         for route in routes:
@@ -452,7 +536,7 @@ class RouteService:
                 if route_junctions & affected:
                     matching.append(event)
             route["incidents"] = [self._incident_view(event) for event in matching]
-            route["incident_count"] = len(matching)
+            route["incident_count"] = len(matching) if available else None
             route["incident_ids"] = [event.get("event_id") for event in matching]
 
     @staticmethod
@@ -518,6 +602,7 @@ class RouteService:
         data = {
             "origin": origin_place, "destination": destination_place,
             "basis": meta["basis"], "forecast": meta["forecast"],
+            "data_provenance": meta["data_provenance"],
             "forecast_unavailable_reason": meta["forecast_unavailable_reason"],
             "free_flow_as_of": meta["free_flow_as_of"],
             "route_count": meta["route_count"], "fastest_rank": best["rank"],
@@ -585,7 +670,7 @@ class RouteService:
         chosen = matches[0]
         features = self.features()
         area_row = None
-        if isinstance(features, dict):
+        if isinstance(features, dict) and not self._is_stale_payload(features):
             needle = (chosen.get("area") or "").lower()
             name = (chosen.get("name") or "").lower()
             for area in features.get("areas") or []:
@@ -597,11 +682,23 @@ class RouteService:
                     break
         forecast = self.forecast(None)
         node = None
-        if isinstance(forecast, dict):
+        if isinstance(forecast, dict) and not self._is_stale_payload(forecast):
             node = self._nearest_node(chosen["lat"], chosen["lon"], forecast.get("nodes") or [])
-        incidents = self._incidents_near(chosen)
+        incident_snapshot = self.incidents()
+        incidents = self._incidents_near(chosen, incident_snapshot)
+        feature_stale = isinstance(features, dict) and self._is_stale_payload(features)
+        forecast_stale = isinstance(forecast, dict) and self._is_stale_payload(forecast)
+        incident_stale = (isinstance(incident_snapshot, dict)
+                          and self._is_stale_payload(incident_snapshot))
         data = {"place": chosen, "area_figures": None, "forecast": None,
-                "incident_count": len(incidents), "incidents": incidents}
+                "data_provenance": {
+                    "features": features.get("_data_source") if isinstance(features, dict) else None,
+                    "forecast": forecast.get("_data_source") if isinstance(forecast, dict) else None,
+                    "incidents": (incident_snapshot.get("_data_source")
+                                  if isinstance(incident_snapshot, dict) else None),
+                },
+                "incident_count": None if incident_stale else len(incidents),
+                "incidents": incidents}
         details = []
         if area_row is not None:
             observed = area_row.get("avg_current_speed_kmh")
@@ -634,10 +731,13 @@ class RouteService:
             details.append("Active events nearby: %s"
                            % "; ".join(self._incident_line(event) for event in incidents[:3]))
         if not details:
-            return _out("empty",
+            return _out("stale" if (feature_stale or forecast_stale or incident_stale)
+                        else "empty",
                         "I don't have a current traffic reading for %s right now."
                         % chosen["name"], data=data)
         availability = "live" if (area_row is not None or node is not None) else "empty"
+        if feature_stale or forecast_stale or incident_stale:
+            availability = "stale"
         headline = "Here is the current traffic around %s." % chosen["name"]
         return _out(availability, headline, details, data)
 
@@ -650,9 +750,10 @@ class RouteService:
                                  [node["lon"] for node in usable])
         return usable[int(distances.argmin())]
 
-    def _incidents_near(self, place):
-        snapshot = self.incidents()
-        if not isinstance(snapshot, dict):
+    def _incidents_near(self, place, snapshot=None):
+        if snapshot is None:
+            snapshot = self.incidents()
+        if not isinstance(snapshot, dict) or self._is_stale_payload(snapshot):
             return []
         needle_area = (place.get("area") or "").lower()
         needle_name = (place.get("name") or "").lower()
@@ -670,11 +771,7 @@ class RouteService:
     # --------------------------------------------------------------- forecast
     def traffic_forecast(self, place=None, horizon_min=None):
         """DCRNN forecast for a place (or the whole city) at a supported horizon."""
-        health = self.health()
-        horizons = []
-        if isinstance(health, dict):
-            horizons = [int(value) for value in (health.get("horizons_min") or [])
-                        if str(value).isdigit()]
+        horizons = self._available_horizons()
         if horizon_min is not None:
             try:
                 requested = int(horizon_min)
@@ -691,6 +788,11 @@ class RouteService:
             return _out("unavailable",
                         "The prediction service did not return a forecast, so I can't give a "
                         "traffic forecast right now.", data={"horizons_min": horizons})
+        if self._is_stale_payload(forecast):
+            return _out("stale", "The latest DCRNN forecast is stale; I can't present it as current.",
+                        data={"horizons_min": horizons, "poll_id": forecast.get("poll_id"),
+                              "forecast_for": forecast.get("forecast_for"),
+                              "data_provenance": {"forecast": forecast.get("_data_source")}})
         nodes = forecast["nodes"]
         horizon = forecast.get("horizon_min")
         mode = forecast.get("mode")
@@ -699,7 +801,10 @@ class RouteService:
                 "sensor_coverage_pct": forecast.get("sensor_coverage_pct"),
                 "warmup_steps": forecast.get("warmup_steps"),
                 "data_age_min": forecast.get("data_age_min"),
-                "horizons_min": horizons}
+                "horizons_min": horizons,
+                "poll_id": forecast.get("poll_id"),
+                "data_source": forecast.get("_data_source"),
+                "data_provenance": {"forecast": forecast.get("_data_source")}}
         if place:
             matches = self.resolve(place)
             if not matches:
@@ -747,6 +852,14 @@ class RouteService:
         incident agent -- never from the model's own guesswork."""
         features = self.features()
         snapshot = self.incidents()
+        features_source = features.get("_data_source") if isinstance(features, dict) else None
+        incidents_source = snapshot.get("_data_source") if isinstance(snapshot, dict) else None
+        features_stale = isinstance(features, dict) and self._is_stale_payload(features)
+        incidents_stale = isinstance(snapshot, dict) and self._is_stale_payload(snapshot)
+        if features_stale:
+            features = None
+        if incidents_stale:
+            snapshot = None
         heavy_areas = []
         if isinstance(features, dict):
             for area in features.get("areas") or []:
@@ -767,7 +880,11 @@ class RouteService:
         data = {"heavy_areas": heavy_areas, "severe_incident_count": len(incidents),
                 "incidents": incidents,
                 "features_age_min": None,
-                "incidents_scope": "citywide"}
+                "incidents_scope": "citywide",
+                "data_provenance": {
+                    "features": features_source,
+                    "incidents": incidents_source,
+                }}
         details = []
         for area in heavy_areas[:5]:
             details.append("%s: heavy, observed %s km/h, %s min/km delay"
@@ -776,16 +893,25 @@ class RouteService:
         for event in incidents[:3]:
             details.append("Incident: %s" % self._incident_line(event))
         if not details:
+            if features_stale or incidents_stale:
+                return _out("stale",
+                            "The latest area or incident data is stale, so I can't identify "
+                            "current areas to avoid.", data=data)
             if not isinstance(features, dict) and not isinstance(snapshot, dict):
                 return _out("missing",
                             "Neither the area-traffic snapshot nor the incident feed is available, "
                             "so I can't say which areas to avoid.", data=data)
+            if not isinstance(features, dict) or not isinstance(snapshot, dict):
+                return _out("unavailable",
+                            "Some area or incident data is unavailable, so I can't make a complete "
+                            "avoidance summary.", data=data)
             return _out("empty",
                         "No area is reporting heavy congestion and no severe incident is open "
                         "right now, so there is no area I would single out to avoid.", data=data)
         headline = ("%d area(s) are currently heavy and %d severe congestion event(s) are open; "
                     "consider avoiding those." % (len(heavy_areas), len(incidents)))
-        availability = "live" if (heavy_areas or incidents) else "empty"
+        availability = ("stale" if features_stale or incidents_stale else
+                        "live" if (heavy_areas or incidents) else "empty")
         return _out(availability, headline, details, data)
 
     # --------------------------------------------------------------- departure advice
@@ -796,11 +922,7 @@ class RouteService:
             return computed["result"]
         best = computed["routes"][0]
         meta = computed["meta"]
-        health = self.health()
-        horizons = []
-        if isinstance(health, dict):
-            horizons = [int(value) for value in (health.get("horizons_min") or [])
-                        if str(value).isdigit()]
+        horizons = self._available_horizons()
         max_horizon = max(horizons) if horizons else None
         eta_min = best["summary"]["eta_min"]
         horizon_text = ("up to +%d minutes" % max_horizon if max_horizon is not None
@@ -811,6 +933,7 @@ class RouteService:
             "eta_min": eta_min, "total_length_km": best["summary"]["total_length_km"],
             "gain_min": best.get("gain_min"), "horizons_min": horizons,
             "max_horizon_min": max_horizon, "forecast": meta["forecast"],
+            "data_provenance": meta["data_provenance"],
             "departure_advice_scope": "current_conditions_only",
         }
         details = []

@@ -9,11 +9,11 @@ This guide supplements the main project README. The Interaction Agent uses Amazo
 
 
 2. Get the code
-git clone --branch agentic https://github.com/AnjKal/Real-Time-Traffic-Congestion-Pred.git
+git clone --branch interagent https://github.com/AnjKal/Real-Time-Traffic-Congestion-Pred.git
 cd Real-Time-Traffic-Congestion-Pred
-For an existing clone, switch to agentic and pull from the team repository (use team or origin according to git remote -v). Preserve local changes before switching or pulling.
-git switch agentic
-git pull team agentic
+For an existing clone, switch to interagent and pull from the team repository (use team or origin according to git remote -v). Preserve local changes before switching or pulling.
+git switch interagent
+git pull team interagent
 
 
 3. Configure live traffic
@@ -66,7 +66,42 @@ Use the journey monitoring/subscription controls to receive notifications. The n
 
 
 7. Architecture and API
-The webapp Interaction Agent reads existing published incident, feature and journey snapshots and model health. Its six read-only tools are get_incidents, get_congestion_summary, get_journeys, get_journey, get_route_recommendations, and get_system_status. Bedrock selects tools and generates grounded answers; validation and fallback logic reduce unsupported claims. Notifications are generated independently of the LLM.
+The Interaction Agent retains all 13 existing tools and reads traffic through a configurable source:
+
+| `INTERACTION_DATA_SOURCE_MODE` | Traffic behavior |
+|---|---|
+| `kafka_only` | Traffic observations, forecasts, area features and incidents come only from Kafka. Missing or stale Kafka data is reported as missing, stale or unavailable; snapshots and forecast HTTP responses are not substituted. Requires `KAFKA_BOOTSTRAP_SERVERS`. |
+| `kafka_preferred` | Read Kafka first. JSON snapshots and the forecast endpoint are used only when `INTERACTION_KAFKA_SNAPSHOT_FALLBACK=true`; fallback data is labeled `snapshot_fallback` or `http_fallback` and retains its own freshness. |
+| `snapshot` | Existing local regression mode (the default): incident/features/journey snapshots and the existing model-service forecast path remain available without Kafka. |
+
+Compose sets `KAFKA_BOOTSTRAP_SERVERS` and runs the webapp in `kafka_preferred` mode with fallback disabled. For local configuration, set these environment variables on the webapp:
+
+```powershell
+$env:INTERACTION_DATA_SOURCE_MODE = "kafka_only"
+$env:KAFKA_BOOTSTRAP_SERVERS = "localhost:9092"
+```
+
+Agent 3 subscribes to all five existing topics, each with a separate, process-unique group and `auto_offset_reset=earliest`, so retained messages rebuild an empty in-memory cache at startup:
+
+| Topic | Agent 3 consumer group pattern | Tools using the data |
+|---|---|---|
+| `traffic.raw` | `interaction-agent-<instance>-raw` | `plan_route`, `suggest_departure`, `start_journey_monitoring` (observed/free-flow readings) |
+| `traffic.predictions` | `interaction-agent-<instance>-predictions` | `get_location_traffic`, `get_traffic_forecast`, `plan_route`, `suggest_departure`, `start_journey_monitoring` |
+| `traffic.features` | `interaction-agent-<instance>-features` | `get_congestion_summary`, `get_location_traffic`, `get_areas_to_avoid` |
+| `traffic.congestion_events` | `interaction-agent-<instance>-congestion_events` | `get_incidents`, `get_location_traffic`, `get_areas_to_avoid`, `plan_route`, `start_journey_monitoring` |
+| `traffic.journey_events` | `interaction-agent-<instance>-journey_events` | `get_journeys`, `get_journey`, `get_route_recommendations` (decision data only) |
+
+All tools remain available: `get_incidents`, `get_congestion_summary`, `get_journeys`, `get_journey`, `get_route_recommendations`, `get_system_status`, `resolve_location`, `plan_route`, `get_location_traffic`, `get_traffic_forecast`, `get_areas_to_avoid`, `suggest_departure`, and `start_journey_monitoring`. The route tools continue to use local road-graph, map and geographical resources; Kafka supplies traffic inputs rather than route geometry. Journey events currently do **not** contain source/destination, full route details/geometry, or route-switch history. Agent 3 therefore retains supplemental `JourneyMemory` access for those fields and does not infer them from Kafka. No Agent 2 changes are required.
+
+Bedrock continues to select tools and produce grounded answers; validation and fallback logic reduce unsupported claims. Notifications use the same configured `LiveDataSources`. The `/health` HTTP call remains an operational model-readiness check, not a traffic-data source in Kafka-only mode.
+
+After starting the webapp using your chosen local runtime, verify mode, group IDs, per-topic connectivity, cache readiness, producer/record timestamps and provenance with:
+
+```powershell
+Invoke-RestMethod http://localhost:8010/api/interaction/status | ConvertTo-Json -Depth 8
+```
+
+For Kafka-only live testing, provide a reachable broker and let all five consumers rebuild state from retained records before testing traffic tools. `connected: true` denotes broker connectivity; check each topic's `cache_ready` and `freshness` before interpreting a tool result. To test offline without a broker, leave the mode at `snapshot` and run the test suites in Section 8. This status check makes no Bedrock inference.
 
 Key endpoints:
 Method	Endpoint
@@ -101,7 +136,7 @@ For offline development, run python dev_stub_model_service.py in one terminal an
 9. Maintenance and troubleshooting
 - Model not ready: inspect docker compose logs -f pipeline and wait for initialization.
 - Bedrock errors: check AWS profile, region, permissions, model access and credentials inside the container. Check docker compose logs --tail 100 webapp for safe grounding diagnostics.
-- Missing/stale data: check pipeline health, TomTom quota and published snapshots. Do not treat stale data as current.
+- Missing/stale Kafka data: inspect `GET /api/interaction/status` for per-topic connection state, readiness, timestamps and freshness. In `kafka_only` mode missing data is not replaced; in `kafka_preferred` mode fallback must be explicitly enabled and is labeled. Do not treat stale data as current.
 - After editing the TomTom key in .env, recreate the pipeline without rebuilding:
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-build --force-recreate --no-deps pipeline
 - After changing webapp code or dependencies, rebuild the webapp:

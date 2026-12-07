@@ -1,16 +1,16 @@
 """The User Interaction Agent (Phase 1-4).
 
-The third agent in the system: it talks to the traveller. It does not compute congestion, route or
-predict anything -- it reads what the incident monitoring agent, the journey intelligence agent and
-the feature aggregator have already published, and answers questions about it (Phase 1), remembers
-the conversation (Phase 2), speaks first with relevant proactive notifications (Phase 3), and is
-served over the existing web app's HTTP API with a controlled notification runtime (Phase 4).
+The third agent in the system: it talks to the traveller. It consumes already-published traffic
+data, does not train or run the prediction model, and uses the existing local road graph for
+on-demand route tools. It answers questions about published traffic and journey data (Phase 1),
+remembers the conversation (Phase 2), speaks first with relevant proactive notifications (Phase 3),
+and is served over the existing web app's HTTP API with a controlled notification runtime (Phase 4).
 
 Layers, each replaceable on its own:
 
     config.py         environment-driven settings; ``INTERACTION_LLM_PROVIDER=mock`` by default
     llm.py            the provider seam: a deterministic mock now, Amazon Bedrock Converse later
-    tools.py          read-only tools over the published data, each reporting its own availability
+    tools.py          data-source adapters and tools, each reporting its own availability
     memory.py         optional SQLite conversation memory (sessions, messages, context)
     notifications.py  proactive notifications: relevance, dedup/cooldown and SQLite storage
     security.py       opaque session credentials, so a session id alone is not ownership
@@ -50,6 +50,7 @@ from webapp.interaction_agent.llm import (BedrockConverseProvider, LLMProvider, 
                                           build_llm_provider, detect_followup, detect_intent,
                                           route_arguments)
 from webapp.interaction_agent.memory import ConversationMemory, build_memory
+from webapp.interaction_agent.kafka_data import KafkaInteractionData
 from webapp.interaction_agent.notifications import (NOTIF_INCIDENT, NOTIF_INCIDENT_RESOLVED,
                                                     NOTIF_JOURNEY_COMPLETED, NOTIF_JOURNEY_DELAY,
                                                     NOTIF_ROUTE_ALTERNATIVE, NOTIFICATION_TYPES,
@@ -71,6 +72,7 @@ __all__ = [
     "ProviderUnavailable", "ToolCall", "build_llm_provider", "detect_followup", "detect_intent",
     "route_arguments", "geo", "RouteService", "ConfirmationLedger",
     "ConversationMemory", "build_memory",
+    "KafkaInteractionData",
     "NOTIF_INCIDENT", "NOTIF_INCIDENT_RESOLVED", "NOTIF_JOURNEY_DELAY", "NOTIF_ROUTE_ALTERNATIVE",
     "NOTIF_JOURNEY_COMPLETED", "NOTIFICATION_TYPES", "Notification", "NotificationStore",
     "build_notification_store", "process_notifications", "evaluate_dedup", "severity_rank",

@@ -68,6 +68,8 @@ services:
     environment:
       MODEL_SERVICE_URL: http://pipeline:8001
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      INTERACTION_DATA_SOURCE_MODE: kafka_preferred
+      INTERACTION_KAFKA_SNAPSHOT_FALLBACK: "false"
     volumes:
       - ./data:/app/data
     ports:

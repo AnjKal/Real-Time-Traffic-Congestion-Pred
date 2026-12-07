@@ -23,6 +23,8 @@ DEFAULT_MODEL_SERVICE_URL = "http://127.0.0.1:8001"
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_REQUEST_TIMEOUT_S = 10.0
 DEFAULT_STALE_AFTER_MIN = 10.0                      # the model polls every 2 min; 10 min is stale
+DEFAULT_DATA_SOURCE_MODE = "snapshot"
+DATA_SOURCE_MODES = ("kafka_only", "kafka_preferred", "snapshot")
 
 # Amazon Bedrock Converse (Phase 6). Only read when INTERACTION_LLM_PROVIDER=bedrock. None of these
 # is a credential: boto3 resolves AWS credentials from its own chain, so nothing is stored here.
@@ -132,6 +134,9 @@ class InteractionConfig:
     model_service_url: str = DEFAULT_MODEL_SERVICE_URL
     request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S
     stale_after_min: float = DEFAULT_STALE_AFTER_MIN
+    data_source_mode: str = DEFAULT_DATA_SOURCE_MODE
+    kafka_bootstrap_servers: str = ""
+    kafka_snapshot_fallback: bool = False
     memory_db_path: str = DEFAULT_MEMORY_DB_PATH
     memory_max_messages: int = DEFAULT_MEMORY_MAX_MESSAGES
     memory_enabled: bool = DEFAULT_MEMORY_ENABLED
@@ -143,6 +148,12 @@ class InteractionConfig:
         if self.llm_provider not in SUPPORTED_PROVIDERS:
             raise ConfigError("INTERACTION_LLM_PROVIDER must be one of %s, got %r"
                               % (list(SUPPORTED_PROVIDERS), self.llm_provider))
+        if self.data_source_mode not in DATA_SOURCE_MODES:
+            raise ConfigError("INTERACTION_DATA_SOURCE_MODE must be one of %s, got %r"
+                              % (list(DATA_SOURCE_MODES), self.data_source_mode))
+        if (self.data_source_mode == "kafka_only"
+                and not str(self.kafka_bootstrap_servers).strip()):
+            raise ConfigError("KAFKA_BOOTSTRAP_SERVERS is required in kafka_only mode")
         if not str(self.memory_db_path).strip():
             raise ConfigError("INTERACTION_MEMORY_DB_PATH must not be blank")
         if float(self.bedrock_temperature) < 0.0 or float(self.bedrock_temperature) > 1.0:
@@ -180,6 +191,9 @@ class InteractionConfig:
                      or DEFAULT_REGION).strip()
         model_id = str(source.get("BEDROCK_MODEL_ID") or DEFAULT_BEDROCK_MODEL_ID).strip()
         url = str(source.get("MODEL_SERVICE_URL") or DEFAULT_MODEL_SERVICE_URL).strip()
+        data_source_mode = str(source.get("INTERACTION_DATA_SOURCE_MODE",
+                                          DEFAULT_DATA_SOURCE_MODE)).strip().lower()
+        kafka_bootstrap_servers = str(source.get("KAFKA_BOOTSTRAP_SERVERS") or "").strip()
         # Absent means "use the default"; present-but-blank is a malformed value and is rejected by
         # __post_init__ rather than silently writing the database somewhere unexpected.
         raw_db_path = source.get("INTERACTION_MEMORY_DB_PATH")
@@ -205,6 +219,11 @@ class InteractionConfig:
                                         "INTERACTION_REQUEST_TIMEOUT", DEFAULT_REQUEST_TIMEOUT_S),
             stale_after_min=_as_float(source.get("INTERACTION_STALE_AFTER_MIN"),
                                       "INTERACTION_STALE_AFTER_MIN", DEFAULT_STALE_AFTER_MIN),
+            data_source_mode=data_source_mode or DEFAULT_DATA_SOURCE_MODE,
+            kafka_bootstrap_servers=kafka_bootstrap_servers,
+            kafka_snapshot_fallback=_as_bool(
+                source.get("INTERACTION_KAFKA_SNAPSHOT_FALLBACK"),
+                "INTERACTION_KAFKA_SNAPSHOT_FALLBACK", False),
             memory_db_path=db_path,
             memory_max_messages=_as_int(source.get("INTERACTION_MEMORY_MAX_MESSAGES"),
                                         "INTERACTION_MEMORY_MAX_MESSAGES",

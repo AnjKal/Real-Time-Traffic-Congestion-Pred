@@ -1927,7 +1927,8 @@ class InteractionAgent:
             steps=step, retries=ground_retries, fallback=fallback_activated,
             grounding_reasons=grounding_reasons, error=error, response=last_response,
             explicit_route=bool(route_arguments(text)),
-            duration_ms=int((time.perf_counter() - started) * 1000))
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            data_results=results)
 
         return AgentReply(text=final_text, provider=self.provider.name, tool_calls=invocations,
                           steps=step, error=error, session_id=session)
@@ -2048,7 +2049,7 @@ def _places_from(data) -> List[str]:
 
 def _log_turn(session, provider, selected_journey, chosen_tools, invocations,
               steps, retries, fallback, grounding_reasons, error, response, duration_ms,
-              explicit_route=False):
+              explicit_route=False, data_results=None):
     """Emit one structured, greppable diagnostic line for a turn.
 
     It records only what helps diagnose a turn -- which tools ran and whether they succeeded, data
@@ -2067,6 +2068,14 @@ def _log_turn(session, provider, selected_journey, chosen_tools, invocations,
         "tools_chosen": ordered_unique(chosen_tools),
         "tools_run": [{"tool": call.name, "ok": call.ok, "availability": call.availability}
                       for call in invocations],
+        "data_provenance": [
+            {"tool": result.get("tool"),
+             "source": (result.get("data") or {}).get("data_provenance")}
+            for result in data_results or []
+            if isinstance(result, dict)
+            and isinstance(result.get("data"), dict)
+            and result["data"].get("data_provenance") is not None
+        ],
         # Which tools actually returned usable evidence this turn (intent/evidence scope), so a
         # reader can tell a route turn from a journey one without the question or the answer.
         "evidence_tools": ordered_unique(
