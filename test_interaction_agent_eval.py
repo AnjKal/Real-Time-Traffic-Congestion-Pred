@@ -37,6 +37,8 @@ import pandas as pd
 from webapp.interaction_agent import (InteractionAgent, InteractionConfig, LLMResponse,
                                       MockLLMProvider, ToolCall, build_default_registry)
 from webapp.interaction_agent.agent import (DIAGNOSTIC_PREFIX, _compact_for_prompt,
+                                            _areas_to_avoid_fallback,
+                                            _fallback_response_supported,
                                             _has_unsupported_claim, _numeric_metric)
 from webapp.interaction_agent.llm import BedrockConverseProvider, route_arguments
 from webapp.interaction_agent.route_service import RouteService
@@ -455,6 +457,55 @@ class TestAreasAndDeparture(unittest.TestCase):
         self.assertIn("Koramangala", "\n".join(result["details"]))
         self.assertEqual(result["data"]["incidents_scope"], "citywide")
 
+    def test_producer_severity_and_named_junctions_are_preserved_for_avoidance(self):
+        events = [
+            dict(fresh_incident(event_id="evt-high", area="Hebbal", severity="high"),
+                 affected_junctions=[{"junction_id": "J001", "name": "Hebbal Flyover",
+                                      "area": "Hebbal"}]),
+            dict(fresh_incident(event_id="evt-moderate", area="Indiranagar",
+                                severity="moderate"),
+                 affected_junctions=[{"junction_id": "J006", "name": "100 Feet Road Junction",
+                                      "area": "Indiranagar"}]),
+            fresh_incident(event_id="evt-low", area="Jayanagar", severity="low"),
+        ]
+        self.sources.incidents_holder.value = incident_snapshot(events)
+        result = self.registry.call("get_areas_to_avoid")
+        incidents = result["data"]["incidents"]
+
+        self.assertEqual(result["data"]["incident_count"], 3)
+        self.assertEqual(result["data"]["severe_incident_count"], 1)
+        self.assertEqual(result["data"]["moderate_incident_count"], 1)
+        self.assertEqual([item["event_id"] for item in incidents],
+                         ["evt-high", "evt-moderate"])
+        self.assertEqual(incidents[0]["severity_class"], "high")
+        self.assertEqual(incidents[0]["affected_junctions"][0]["name"], "Hebbal Flyover")
+
+        fallback = _areas_to_avoid_fallback(result)
+        self.assertIn("Hebbal Flyover", fallback)
+        self.assertIn("Hebbal", fallback)
+        self.assertIn("high-severity", fallback)
+        self.assertTrue(_fallback_response_supported(
+            fallback, "Which areas or junctions should I avoid?",
+            [result], allowed_tools=["get_areas_to_avoid"]))
+
+    def test_avoidance_fallback_returns_structured_names_after_an_irrelevant_draft(self):
+        event = dict(fresh_incident(area="Hebbal", severity="high"),
+                     affected_junctions=[{"junction_id": "J001", "name": "Hebbal Flyover",
+                                          "area": "Hebbal"}])
+        self.sources.incidents_holder.value = incident_snapshot([event])
+        provider = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(tool_calls=[ToolCall("get_areas_to_avoid", {}, "avoid")]),
+            LLMResponse(text="There are six roads to avoid."),
+            LLMResponse(text="There are six roads to avoid."),
+        ])
+        reply = make_agent(self.sources, self.service, provider=provider).answer(
+            "Which areas or junctions should I avoid?")
+
+        self.assertIn("Koramangala", reply.text)
+        self.assertIn("Hebbal Flyover", reply.text)
+        self.assertIn("high-severity", reply.text)
+        self.assertNotIn("six roads", reply.text.lower())
+
     def test_departure_advice_is_bounded_by_available_horizons(self):
         result = self.registry.call("suggest_departure", {"origin": RVC, "destination": SILK_BOARD})
         self.assertEqual(result["availability"], "live")
@@ -758,6 +809,26 @@ class TestRelevance(unittest.TestCase):
         self.assertIn("get_congestion_summary", [call.name for call in reply.tool_calls])
         self.assertTrue(reply.text)
 
+    def test_hedged_answer_about_another_location_is_still_irrelevant(self):
+        sources = EvalSources(features=feature_snapshot([feature_area(area="Jayanagar")]),
+                              health=HEALTH_READY)
+        result = build_default_registry(
+            sources, route_service=make_service(sources)).call(
+                "get_location_traffic", {"place": "Jayanagar"})
+        self.assertTrue(_has_unsupported_claim(
+            "I can't confirm traffic near Jayanagar.",
+            [result], question="How is traffic around Hebbal?"))
+
+    def test_unrelated_location_speed_cannot_ground_the_requested_location(self):
+        sources = EvalSources(features=feature_snapshot([feature_area(
+            area="Jayanagar", observed=12.0)]), health=HEALTH_READY)
+        result = build_default_registry(
+            sources, route_service=make_service(sources)).call(
+                "get_location_traffic", {"place": "Jayanagar"})
+        self.assertTrue(_has_unsupported_claim(
+            "Traffic around Hebbal is moving at 12 km/h.",
+            [result], question="How is traffic around Hebbal?"))
+
 
 # --------------------------------------------------------------------------- 8. conversation
 
@@ -789,6 +860,28 @@ class TestConversationContext(unittest.TestCase):
         agent.answer("Is there a faster route?", session_id=session)
         self.assertIn(RVC, provider.calls[-1]["context"]["places"])
         self.assertIn(SILK_BOARD, provider.calls[-1]["context"]["places"])
+
+    def test_new_location_replaces_unrelated_history_and_dashboard_journey_context(self):
+        provider = ScriptedBedrock(bedrock_config(), [
+            LLMResponse(tool_calls=[ToolCall(
+                "get_location_traffic", {"place": "Jayanagar"}, "location")]),
+            LLMResponse(text="Traffic around Jayanagar is heavy."),
+        ])
+        agent = make_agent(self.sources, self.service, provider=provider)
+        session = agent.new_session()
+        agent.memory.update_context(
+            session, last_intent="journey", places=[RVC, SILK_BOARD],
+            journey_ids=[JOURNEY_ID], selected_journey_id=JOURNEY_ID)
+
+        reply = agent.answer("How is traffic in Jayanagar?", session_id=session,
+                             journey_id=JOURNEY_ID)
+
+        self.assertEqual([call.name for call in reply.tool_calls], ["get_location_traffic"])
+        context = provider.calls[0]["context"]
+        self.assertEqual(context.get("places"), ["Jayanagar"])
+        self.assertNotIn("selected_journey_id", context)
+        self.assertNotIn(RVC, context.get("places", []))
+        self.assertNotIn(SILK_BOARD, context.get("places", []))
 
     def test_mock_drives_a_from_to_route_question_without_a_dashboard_selection(self):
         reply = make_agent(self.sources, self.service, provider=MockLLMProvider()).answer(

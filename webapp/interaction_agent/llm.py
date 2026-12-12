@@ -35,6 +35,14 @@ from typing import Any, Dict, List, Optional, Sequence
 class ProviderUnavailable(RuntimeError):
     """The configured provider cannot be used (not enabled, SDK missing, no credentials)."""
 
+    def __init__(self, message, error_code=None, request_id=None, failure_kind=None,
+                 request_shape=None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.request_id = request_id
+        self.failure_kind = failure_kind or "provider_error"
+        self.request_shape = request_shape
+
 
 @dataclass(frozen=True)
 class ToolCall:
@@ -57,6 +65,7 @@ class LLMResponse:
     tool_calls: List[ToolCall] = field(default_factory=list)
     stop_reason: Optional[str] = None
     usage: Optional[Dict[str, Any]] = None
+    request_shape: Optional[Dict[str, Any]] = None
 
     @property
     def wants_tools(self) -> bool:
@@ -455,8 +464,33 @@ _BOTOCORE_ERROR_MESSAGES = {
 }
 
 _CLIENT_ERROR_DEFAULT = "AWS rejected the request."
+_CLIENT_ERROR_KINDS = {
+    "ValidationException": "invalid_request",
+    "ThrottlingException": "throttling",
+    "TooManyRequestsException": "throttling",
+    "AccessDeniedException": "authorization",
+    "UnrecognizedClientException": "authorization",
+    "ExpiredTokenException": "authorization",
+    "InvalidSignatureException": "authorization",
+    "ModelNotReadyException": "model_unavailable",
+    "ModelTimeoutException": "timeout",
+    "ServiceUnavailableException": "service_unavailable",
+    "InternalServerException": "service_error",
+    "ResourceNotFoundException": "configuration_error",
+}
 _BEDROCK_GENERIC_ERROR = "Amazon Bedrock could not be reached. Please try again."
 _BEDROCK_MALFORMED_ERROR = "Amazon Bedrock returned a response that could not be understood."
+_BOTOCORE_ERROR_KINDS = {
+    "EndpointConnectionError": "connectivity",
+    "ConnectTimeoutError": "connectivity",
+    "ReadTimeoutError": "timeout",
+    "ConnectionClosedError": "connectivity",
+    "SSLError": "connectivity",
+    "ProxyConnectionError": "connectivity",
+    "ParamValidationError": "invalid_request",
+    "NoCredentialsError": "authorization",
+    "PartialCredentialsError": "authorization",
+}
 
 
 class BedrockConverseProvider(LLMProvider):
@@ -511,15 +545,20 @@ class BedrockConverseProvider(LLMProvider):
     # -- the one interface method ---------------------------------------------
     def converse(self, messages, tools, system="", context=None):
         """Send the conversation to Converse and translate the reply into an :class:`LLMResponse`."""
+        request = None
         try:
             request = self._build_request(messages, tools, system, context)
             client = self._get_client()
             response = client.converse(**request)
-        except ProviderUnavailable:
+            parsed = self._parse_response(response)
+        except ProviderUnavailable as exc:
+            if exc.request_shape is None:
+                exc.request_shape = self._request_shape(request)
             raise
         except Exception as exc:                          # translate everything else safely
-            raise self._translate_error(exc) from exc
-        return self._parse_response(response)
+            raise self._translate_error(exc, self._request_shape(request)) from exc
+        parsed.request_shape = self._request_shape(request)
+        return parsed
 
     # -- request building ------------------------------------------------------
     def _build_request(self, messages, tools, system, context):
@@ -534,6 +573,38 @@ class BedrockConverseProvider(LLMProvider):
         if tools:
             request["toolConfig"] = as_tool_config(tools)
         return request
+
+    @staticmethod
+    def _request_shape(request):
+        """Return safe structural diagnostics without retaining prompts or tool arguments."""
+        if not isinstance(request, dict):
+            return None
+        messages = request.get("messages") or []
+        tool_use_ids = []
+        tool_result_ids = []
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            for block in message.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                tool_use = block.get("toolUse")
+                if isinstance(tool_use, dict):
+                    tool_use_ids.append(str(tool_use.get("toolUseId") or ""))
+                tool_result = block.get("toolResult")
+                if isinstance(tool_result, dict):
+                    tool_result_ids.append(str(tool_result.get("toolUseId") or ""))
+        return {
+            "message_roles": [message.get("role") for message in messages
+                              if isinstance(message, dict)],
+            "message_count": len(messages),
+            "tool_config_present": isinstance(request.get("toolConfig"), dict),
+            "tool_use_count": len(tool_use_ids),
+            "tool_result_count": len(tool_result_ids),
+            "tool_use_result_pairs_match": (
+                len(tool_use_ids) == len(tool_result_ids)
+                and sorted(tool_use_ids) == sorted(tool_result_ids)),
+        }
 
     def _inference_config(self):
         config: Dict[str, Any] = {"maxTokens": int(self.config.bedrock_max_tokens)}
@@ -598,8 +669,13 @@ class BedrockConverseProvider(LLMProvider):
                 converted.append({"role": "user", "content": pending_results})
                 pending_results = []
             if role == "user":
-                converted.append({"role": "user",
-                                  "content": [{"text": str(message.get("content") or "")}]})
+                block = {"text": str(message.get("content") or "")}
+                if (converted and converted[-1].get("role") == "user"
+                        and all("toolResult" not in item
+                                for item in converted[-1].get("content") or [])):
+                    converted[-1]["content"].append(block)
+                else:
+                    converted.append({"role": "user", "content": [block]})
             elif role == "assistant":
                 converted.append({"role": "assistant", "content": cls._assistant_content(message)})
         if pending_results:
@@ -682,25 +758,38 @@ class BedrockConverseProvider(LLMProvider):
 
     # -- error translation -----------------------------------------------------
     @staticmethod
-    def _translate_error(exc):
+    def _translate_error(exc, request_shape=None):
         """Map any SDK exception onto a safe :class:`ProviderUnavailable` (no traces, no secrets)."""
         try:
             from botocore import exceptions as boto_exc
         except ImportError:                               # no SDK: nothing to classify
-            return ProviderUnavailable(_BEDROCK_GENERIC_ERROR)
+            return ProviderUnavailable(_BEDROCK_GENERIC_ERROR,
+                                      request_shape=request_shape)
         if isinstance(exc, boto_exc.ClientError):
             code = ""
+            request_id = None
             try:
-                code = str(((exc.response or {}).get("Error") or {}).get("Code") or "")
+                response = exc.response or {}
+                code = str((response.get("Error") or {}).get("Code") or "")
+                request_id = (response.get("ResponseMetadata") or {}).get("RequestId")
             except Exception:                             # noqa: BLE001 - keep the message safe
                 code = ""
             detail = _CLIENT_ERROR_MESSAGES.get(code, _CLIENT_ERROR_DEFAULT)
-            return ProviderUnavailable("Amazon Bedrock request failed: %s" % detail)
+            return ProviderUnavailable(
+                "Amazon Bedrock request failed: %s" % detail,
+                error_code=code or None, request_id=request_id,
+                failure_kind=_CLIENT_ERROR_KINDS.get(code, "service_error"),
+                request_shape=request_shape)
         for klass in type(exc).__mro__:
             detail = _BOTOCORE_ERROR_MESSAGES.get(klass.__name__)
             if detail:
-                return ProviderUnavailable("Amazon Bedrock request failed: %s" % detail)
-        return ProviderUnavailable(_BEDROCK_GENERIC_ERROR)
+                return ProviderUnavailable(
+                    "Amazon Bedrock request failed: %s" % detail,
+                    failure_kind=_BOTOCORE_ERROR_KINDS.get(
+                        klass.__name__, "provider_error"),
+                    request_shape=request_shape)
+        return ProviderUnavailable(_BEDROCK_GENERIC_ERROR,
+                                  request_shape=request_shape)
 
 
 def build_llm_provider(config):

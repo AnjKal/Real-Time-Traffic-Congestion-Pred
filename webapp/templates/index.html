@@ -1079,6 +1079,7 @@
   const TA_HISTORY_LIMIT = 50;
   const TA_NOTIF_LIMIT = 50;
   const TA_POLL_MS = 30000;         // alerts/status refresh interval (configurable)
+  const TA_CHAT_RESET_DELAY_MS = 8000;
   const TA_SUGGESTED = [
     "Are there any traffic incidents?",
     "What are the current congestion conditions?",
@@ -1089,6 +1090,8 @@
   let taSession = null;             // { session_id, session_token } or null
   let taEnsurePromise = null;       // de-duplicates concurrent session creation
   let taSendBusy = false;           // no overlapping chat submissions
+  let taChatResetTimer = null;
+  let taChatResetting = false;
   let taTypingEl = null;            // the "typing" bubble
   let taPollTimer = null;           // the single alerts/status timer
   let taPollBusy = false;           // no overlapping polls
@@ -1228,10 +1231,26 @@
   }
 
   // ------------------------------------------------------------------ chat actions
+  function taCancelChatReset() {
+    if (taChatResetTimer !== null) {
+      window.clearTimeout(taChatResetTimer);
+      taChatResetTimer = null;
+    }
+  }
+  function taScheduleChatReset() {
+    taCancelChatReset();
+    if (taSendBusy || taChatResetting) return;
+    taChatResetTimer = window.setTimeout(() => {
+      taChatResetTimer = null;
+      if (taSendBusy || taChatResetting) return;
+      taNewConversation(true).catch(e => taAppendMsg("meta", taErrorText(e)));
+    }, TA_CHAT_RESET_DELAY_MS);
+  }
   async function taSend(rawText) {
     const message = String(rawText == null ? "" : rawText).trim();
-    if (!message || taSendBusy) return;             // empty or a double-click: ignored
+    if (!message || taSendBusy || taChatResetting) return; // empty or a double-click: ignored
     if (message.length > 2000) { taAppendMsg("meta", "That message is too long (max 2000 characters)."); return; }
+    taCancelChatReset();
     taSendBusy = true;
     el("ta-send").disabled = true;
     el("ta-input").value = ""; el("ta-input").style.height = "";
@@ -1259,6 +1278,7 @@
     } finally {
       taSendBusy = false;
       el("ta-send").disabled = false;
+      taScheduleChatReset();
     }
   }
   async function taLoadHistory() {
@@ -1282,14 +1302,26 @@
       taClearMsgs(); taShowSuggests();
     } catch (e) { taAppendMsg("meta", taErrorText(e)); }
   }
-  async function taNewConversation() {
-    if (!window.confirm("Start a new conversation? This clears the current chat and its alerts and monitoring.")) return;
-    taSaveSession(null);
-    await taEnsureSession(true);
-    taClearMsgs(); taShowSuggests();
-    taAlerts.length = 0; taMonitored.clear();
-    renderAlerts(); renderSubs(); taUpdateBadge(0); taRefreshMonitorButton();
-    await Promise.allSettled([taLoadNotifications(), taLoadSubscriptions()]);
+  async function taNewConversation(skipConfirmation) {
+    if (taSendBusy || taChatResetting) return;
+    if (!skipConfirmation &&
+        !window.confirm("Start a new conversation? This clears the chat and notification history; active journey monitoring continues.")) return;
+    taCancelChatReset();
+    taChatResetting = true;
+    el("ta-send").disabled = true;
+    const monitoredJourneys = Array.from(taMonitored);
+    try {
+      taSaveSession(null);
+      await taEnsureSession(true);
+      taClearMsgs(); taShowSuggests();
+      taAlerts.length = 0; taMonitored.clear();
+      renderAlerts(); renderSubs(); taUpdateBadge(0); taRefreshMonitorButton();
+      await Promise.all(monitoredJourneys.map(id => taSubscribe(id)));
+      await Promise.allSettled([taLoadNotifications(), taLoadSubscriptions()]);
+    } finally {
+      taChatResetting = false;
+      el("ta-send").disabled = taSendBusy;
+    }
   }
 
   // ------------------------------------------------------------------ notifications
@@ -1334,23 +1366,28 @@
   }
   async function taLoadNotifications() {
     if (!taSession && !(await taEnsureSession())) { renderAlerts(); return; }
+    const sessionId = taSession.session_id;
     try {
       const data = await taWithAuth(() => taApi("/api/notifications?session_id=" +
-        encodeURIComponent(taSession.session_id) + "&limit=" + TA_NOTIF_LIMIT));
+        encodeURIComponent(sessionId) + "&limit=" + TA_NOTIF_LIMIT));
+      if (!taSession || taSession.session_id !== sessionId) return;
       const rows = Array.isArray(data.notifications) ? data.notifications : [];
       taAlerts.length = 0; rows.forEach(r => taAlerts.push(r));
       taUpdateBadge(typeof data.unread === "number" ? data.unread : rows.filter(r => !r.read).length);
       renderAlerts();
     } catch (e) {
+      if (!taSession || taSession.session_id !== sessionId) return;
       el("ta-alerts-state").hidden = false;
       el("ta-alerts-state").textContent = "Alerts unavailable: " + taErrShort(e);
     }
   }
   async function taRefreshUnread() {
     if (!taSession) return;
+    const sessionId = taSession.session_id;
     try {
       const data = await taWithAuth(() => taApi("/api/notifications/unread-count?session_id=" +
-        encodeURIComponent(taSession.session_id)));
+        encodeURIComponent(sessionId)));
+      if (!taSession || taSession.session_id !== sessionId) return;
       taUpdateBadge(typeof data.unread === "number" ? data.unread : 0);
     } catch (e) { /* the badge keeps its previous value */ }
   }
@@ -1404,13 +1441,16 @@
   }
   async function taLoadSubscriptions() {
     if (!taSession && !(await taEnsureSession())) { renderSubs(); return; }
+    const sessionId = taSession.session_id;
     try {
       const data = await taWithAuth(() => taApi("/api/subscriptions?session_id=" +
-        encodeURIComponent(taSession.session_id)));
+        encodeURIComponent(sessionId)));
+      if (!taSession || taSession.session_id !== sessionId) return;
       taMonitored.clear();
       (data.subscriptions || []).forEach(s => taMonitored.add(s.journey_id));
       renderSubs(); taRefreshMonitorButton();
     } catch (e) {
+      if (!taSession || taSession.session_id !== sessionId) return;
       el("ta-subs-state").hidden = false;
       el("ta-subs-state").textContent = "Monitored journeys unavailable: " + taErrShort(e);
     }
@@ -1508,7 +1548,7 @@
   el("ta-alerts-close").addEventListener("click", () => taOpenAlerts(false));
   el("ta-mark-all").addEventListener("click", taMarkAllRead);
   el("ta-clear").addEventListener("click", taClearConversation);
-  el("ta-new").addEventListener("click", taNewConversation);
+  el("ta-new").addEventListener("click", () => taNewConversation());
   el("ta-form").addEventListener("submit", ev => { ev.preventDefault(); taSend(el("ta-input").value); });
   el("ta-input").addEventListener("keydown", ev => {
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {   // Enter sends, Shift+Enter newlines

@@ -199,6 +199,9 @@ class TestConverseRequestStructure(unittest.TestCase):
         stubber.assert_no_pending_responses()
 
     def test_tool_result_round_trip_preserves_tool_use_id(self):
+        tool_spec = {"toolSpec": {"name": "get_incidents", "description": "incidents",
+                                  "inputSchema": {"json": {
+                                      "type": "object", "properties": {}}}}}
         result = {"tool": "get_incidents", "ok": True, "availability": "live",
                   "headline": "1 event", "details": [], "data": {}, "error": None}
         messages = [
@@ -219,9 +222,10 @@ class TestConverseRequestStructure(unittest.TestCase):
                   "content": [{"toolResult": {"toolUseId": "tu-9", "content": [{"json": result}],
                                               "status": "success"}}]},
              ],
-             "inferenceConfig": {"maxTokens": 1024, "temperature": 0.2}})
+             "inferenceConfig": {"maxTokens": 1024, "temperature": 0.2},
+             "toolConfig": {"tools": [tool_spec]}})
         self.addCleanup(stubber.deactivate)
-        response = provider.converse(messages, tools=[])
+        response = provider.converse(messages, tools=[tool_spec])
         self.assertEqual(response.text, "One event is open.")
         stubber.assert_no_pending_responses()
 
@@ -285,6 +289,16 @@ class TestRequestBuilding(unittest.TestCase):
             {"role": "user", "content": [{"text": "hello"}]},
             {"role": "assistant", "content": [{"text": "hi there"}]},
             {"role": "user", "content": [{"text": "and now?"}]}])
+
+    def test_adjacent_user_turns_are_merged_without_losing_either_message(self):
+        request = self._request(messages=[
+            {"role": "user", "content": "Original question"},
+            {"role": "user", "content": "Corrective instruction"}])
+        self.assertEqual(len(request["messages"]), 1)
+        self.assertEqual(request["messages"][0]["role"], "user")
+        self.assertEqual(
+            [block["text"] for block in request["messages"][0]["content"]],
+            ["Original question", "Corrective instruction"])
 
     def test_assistant_text_and_tool_use_share_one_content_list(self):
         request = self._request(messages=[
@@ -422,6 +436,31 @@ class TestBedrockErrorHandling(unittest.TestCase):
             self.assertNotIn("SECRET-REQUEST-CONTENTS", text, code)
             self.assertNotIn("Traceback", text, code)
 
+    def test_provider_errors_include_sanitized_category_and_request_shape(self):
+        cases = (
+            (ClientError({
+                "Error": {"Code": "ValidationException", "Message": "SENSITIVE"},
+                "ResponseMetadata": {"RequestId": "request-invalid"},
+            }, "Converse"), "invalid_request", "ValidationException", "request-invalid"),
+            (ClientError({
+                "Error": {"Code": "ThrottlingException", "Message": "SENSITIVE"},
+                "ResponseMetadata": {"RequestId": "request-throttled"},
+            }, "Converse"), "throttling", "ThrottlingException", "request-throttled"),
+            (EndpointConnectionError(endpoint_url="https://bedrock.invalid"),
+             "connectivity", None, None),
+        )
+        for error, kind, code, request_id in cases:
+            with self.subTest(kind=kind):
+                provider = BedrockConverseProvider(
+                    bedrock_config(), client=RecordingClient(error=error))
+                with self.assertRaises(ProviderUnavailable) as caught:
+                    provider.converse([{"role": "user", "content": "private text"}], tools=[])
+                self.assertEqual(caught.exception.failure_kind, kind)
+                self.assertEqual(caught.exception.error_code, code)
+                self.assertEqual(caught.exception.request_id, request_id)
+                self.assertEqual(caught.exception.request_shape["message_roles"], ["user"])
+                self.assertNotIn("private text", str(caught.exception))
+
     def test_unknown_client_error_code_is_still_safe(self):
         text = self._raised_message(self._client_error("SomeBrandNewException"))
         self.assertIn("rejected", text)
@@ -527,10 +566,194 @@ class TestAgentLoopWithBedrock(unittest.TestCase):
         self.assertEqual(len(client.requests), 3)
         self.assertEqual(tool_result_blocks(client.requests[0]), [])
         retry_instruction = client.requests[1]["messages"][-1]["content"][0]["text"].lower()
-        self.assertIn("use the relevant available read-only tool", retry_instruction)
+        self.assertIn("current user question", retry_instruction)
+        self.assertIn("any traffic incidents in front of my car?", retry_instruction)
+        self.assertIn("live_claim_without_source", retry_instruction)
+        self.assertIn("use only the necessary read-only tool", retry_instruction)
         self.assertEqual([call.name for call in reply.tool_calls],
                          ["get_incidents", "get_journeys"])
         self.assertIn("zero active incidents ahead", reply.text)
+
+    def test_retry_reexecutes_unavailable_tool_and_completes_with_paired_results(self):
+        unavailable = {
+            "tool": "get_incidents", "ok": False, "availability": "unavailable",
+            "headline": "The live incident feed is temporarily unavailable.",
+            "details": [], "data": {"events": []}, "error": "feed unavailable",
+        }
+        live_event = dict(INCIDENT_EVENT, severity="high", severity_class="high")
+        live = {
+            "tool": "get_incidents", "ok": True, "availability": "live",
+            "headline": "1 active congestion event is reported citywide.",
+            "details": ["1 high-severity incident is open."],
+            "data": {"scope": "citywide", "event_count": 1, "active_count": 1,
+                     "severe_incident_count": 1, "events": [live_event]},
+            "error": None,
+        }
+        agent, client = self._agent([
+            tool_response([{"id": "initial-call", "name": "get_incidents", "input": {}}]),
+            text_response("One congestion event is open."),
+            tool_response([{"id": "retry-call", "name": "get_incidents", "input": {}}]),
+            text_response("One active congestion event is reported citywide."),
+        ])
+        results = iter((unavailable, live))
+        executions = []
+
+        def retrieve(name, arguments):
+            executions.append((name, arguments))
+            return next(results)
+
+        agent.registry.call = retrieve
+        with self.assertLogs("webapp.interaction_agent.agent", level="INFO") as logs:
+            reply = agent.answer("How many traffic incidents are currently open?")
+        record = self._diagnostic(logs)
+
+        self.assertTrue(reply.ok)
+        self.assertIn("one active congestion event", reply.text.lower())
+        self.assertEqual([name for name, _ in executions],
+                         ["get_incidents", "get_incidents"])
+        self.assertEqual(len(client.requests), 4)
+        self.assertTrue(client.requests[3].get("toolConfig"))
+        self.assertEqual([message["role"] for message in client.requests[3]["messages"]],
+                         ["user", "assistant", "user"])
+        paired = tool_result_blocks(client.requests[3])
+        self.assertEqual([block["toolUseId"] for block in paired], ["retry-call"])
+        retry_prompt = client.requests[3]["messages"][0]["content"][0]["text"].lower()
+        self.assertIn("how many traffic incidents are currently open?", retry_prompt)
+        self.assertNotIn("temporarily unavailable", retry_prompt)
+        self.assertIn("1 active congestion event", retry_prompt)
+        self.assertEqual(record["aggregate_usage"]["totalTokens"], 96)
+
+    def test_corrective_retry_refreshes_missing_and_stale_tool_results(self):
+        for availability in ("missing", "stale"):
+            with self.subTest(availability=availability):
+                initial = {
+                    "tool": "get_incidents", "ok": True, "availability": availability,
+                    "headline": "%s incident snapshot." % availability,
+                    "details": [], "data": {"events": []}, "error": None,
+                }
+                live = {
+                    "tool": "get_incidents", "ok": True, "availability": "live",
+                    "headline": "One active congestion event is reported citywide.",
+                    "details": [], "data": {"scope": "citywide", "event_count": 1,
+                                            "active_count": 1,
+                                            "events": [dict(INCIDENT_EVENT)]},
+                    "error": None,
+                }
+                agent, client = self._agent([
+                    tool_response([{"id": "first", "name": "get_incidents", "input": {}}]),
+                    text_response("One congestion event is open."),
+                    tool_response([{"id": "retry", "name": "get_incidents", "input": {}}]),
+                    text_response("One active congestion event is reported citywide."),
+                ])
+                results = iter((initial, live))
+                executions = []
+
+                def retrieve(name, arguments):
+                    executions.append(name)
+                    return next(results)
+
+                agent.registry.call = retrieve
+                reply = agent.answer("How many traffic incidents are open?")
+
+                self.assertTrue(reply.ok)
+                self.assertEqual(executions, ["get_incidents", "get_incidents"])
+                self.assertEqual(len(client.requests), 4)
+                self.assertIn("active congestion event", reply.text.lower())
+
+    def test_retry_tool_config_remains_available_but_extra_tool_is_not_executed(self):
+        unavailable = {
+            "tool": "get_incidents", "ok": False, "availability": "unavailable",
+            "headline": "The incident feed is unavailable.",
+            "details": [], "data": {"events": []}, "error": "feed unavailable",
+        }
+        live = {
+            "tool": "get_incidents", "ok": True, "availability": "live",
+            "headline": "One active incident is reported citywide.",
+            "details": [], "data": {"scope": "citywide", "event_count": 1,
+                                    "active_count": 1, "events": [dict(INCIDENT_EVENT)]},
+            "error": None,
+        }
+        agent, client = self._agent([
+            tool_response([{"id": "first", "name": "get_incidents", "input": {}}]),
+            text_response("One incident is open."),
+            tool_response([{"id": "second", "name": "get_incidents", "input": {}}]),
+            tool_response([{"id": "over-budget", "name": "get_system_status", "input": {}}]),
+        ])
+        results = iter((unavailable, live))
+        executions = []
+
+        def retrieve(name, arguments):
+            executions.append(name)
+            return next(results)
+
+        agent.registry.call = retrieve
+        reply = agent.answer("Are any incidents currently open?")
+
+        self.assertTrue(reply.ok)
+        self.assertEqual(executions, ["get_incidents", "get_incidents"])
+        self.assertEqual(len(client.requests), 4)
+        self.assertTrue(client.requests[3].get("toolConfig"))
+        self.assertIn("congestion event", reply.text.lower())
+        self.assertNotIn("over-budget", reply.text.lower())
+
+    def test_provider_failure_uses_live_evidence_and_logs_safe_request_shape(self):
+        error = ClientError({
+            "Error": {"Code": "ValidationException", "Message": "SENSITIVE_RAW_PROMPT"},
+            "ResponseMetadata": {"RequestId": "request-safe-42"},
+        }, "Converse")
+        client = RecordingClient([
+            tool_response([{"id": "evidence-call", "name": "get_incidents", "input": {}}]),
+            error,
+        ])
+        agent, _ = self._agent([])
+        agent.provider._client = client
+
+        with self.assertLogs("webapp.interaction_agent.agent", level="INFO") as logs:
+            reply = agent.answer("How many incidents are open?")
+
+        record = self._diagnostic(logs)
+        self.assertFalse(reply.ok)
+        self.assertNotEqual(reply.text, PROVIDER_ERROR_REPLY)
+        self.assertIn("congestion event", reply.text.lower())
+        self.assertIn("Silk Board", reply.text)
+        self.assertIn("Silk Board Junction", reply.text)
+        self.assertIn("moderate", reply.text.lower())
+        self.assertTrue(record["provider_error"])
+        self.assertEqual(record["provider_calls"][-1]["error_code"], "ValidationException")
+        self.assertEqual(record["provider_calls"][-1]["request_id"], "request-safe-42")
+        self.assertEqual(record["provider_calls"][-1]["error_kind"], "invalid_request")
+        shape = record["provider_calls"][-1]["request_shape"]
+        self.assertTrue(shape["tool_config_present"])
+        self.assertEqual(shape["message_roles"], ["user", "assistant", "user"])
+        self.assertTrue(shape["tool_use_result_pairs_match"])
+        self.assertIsNone(record["stop_reason"])
+        self.assertIsNone(record["usage"])
+        self.assertIsNone(record["usage_calls"][-1])
+        self.assertEqual(record["aggregate_usage"]["totalTokens"], 29)
+        self.assertNotIn("SENSITIVE_RAW_PROMPT",
+                         " ".join(log.getMessage() for log in logs.records))
+
+    def test_validated_provider_error_fallback_is_remembered_as_grounded(self):
+        memory = ConversationMemory(db_path=":memory:", enabled=True)
+        self.addCleanup(memory.close)
+        client = RecordingClient([
+            tool_response([{"id": "memory-evidence", "name": "get_incidents", "input": {}}]),
+            ClientError({
+                "Error": {"Code": "ValidationException", "Message": "SENSITIVE"},
+            }, "Converse"),
+        ])
+        config = bedrock_config(memory_db_path=":memory:")
+        provider = BedrockConverseProvider(config, client=client)
+        agent = InteractionAgent(
+            config=config, provider=provider, registry=build_default_registry(default_sources()),
+            memory=memory)
+        session_id = agent.new_session()
+
+        reply = agent.answer("How many incidents are open?", session_id=session_id)
+
+        self.assertFalse(reply.ok)
+        self.assertIn("congestion event", reply.text.lower())
+        self.assertTrue(memory.get_context(session_id)["last_answer_grounded"])
 
     def test_multiple_tool_calls_are_all_executed(self):
         agent, client = self._agent([
@@ -544,16 +767,41 @@ class TestAgentLoopWithBedrock(unittest.TestCase):
         self.assertTrue({"tu-1", "tu-2"}.issubset(
             {block["toolUseId"] for block in blocks}))
 
+    def test_diagnostics_aggregate_usage_across_tool_and_answer_calls(self):
+        tool_turn = tool_response([
+            {"id": "status", "name": "get_system_status", "input": {}}])
+        tool_turn["usage"] = {"inputTokens": 20, "outputTokens": 9, "totalTokens": 29}
+        answer_turn = text_response(
+            "The prediction system is ready and reachable.",
+            usage={"inputTokens": 30, "outputTokens": 15, "totalTokens": 45})
+        healthy = default_sources(health={"ready": True, "mode": "test",
+                                          "horizons_min": [5]})
+        agent, _ = self._agent([tool_turn, answer_turn], sources=healthy)
+
+        with self.assertLogs("webapp.interaction_agent.agent", level="INFO") as logs:
+            reply = agent.answer("Is the prediction system running?")
+
+        record = self._diagnostic(logs)
+        self.assertIn("ready", reply.text.lower())
+        self.assertEqual(record["usage_calls"], [
+            {"inputTokens": 20, "outputTokens": 9, "totalTokens": 29},
+            {"inputTokens": 30, "outputTokens": 15, "totalTokens": 45},
+        ])
+        self.assertEqual(record["aggregate_usage"], {
+            "inputTokens": 50, "outputTokens": 24, "totalTokens": 74,
+        })
+
     def test_multi_step_tool_execution(self):
         agent, client = self._agent([
             tool_response([{"id": "a", "name": "get_incidents", "input": {}}]),
             tool_response([{"id": "b", "name": "get_congestion_summary", "input": {}}]),
-            text_response("Done.")])
-        reply = agent.answer("what is going on?")
+            text_response("The incident feed reports one open congestion event.")])
+        reply = agent.answer("What is the current incident and congestion status?")
         self.assertEqual(reply.steps, 3)
         self.assertEqual([call.name for call in reply.tool_calls],
                          ["get_incidents", "get_congestion_summary"])
-        self.assertEqual(reply.text, "Done.")
+        self.assertNotEqual(reply.text, "Done.")
+        self.assertIn("congestion", reply.text.lower())
 
     def test_step_limit_stops_a_looping_model(self):
         looping = tool_response([{"id": "x", "name": "get_incidents", "input": {}}])
@@ -563,22 +811,18 @@ class TestAgentLoopWithBedrock(unittest.TestCase):
         self.assertEqual(reply.text, STEP_LIMIT_REPLY)
         self.assertEqual(len(client.requests), MAX_STEPS)             # never called a fifth time
 
-    def test_a_corrective_retry_does_not_consume_a_tool_step(self):
-        # A full turn (five tool rounds + the answer) already uses MAX_STEPS model turns. Inserting
-        # a corrective retry on top would exhaust the budget if the retry counted as a step and the
-        # agent would give up with the step-limit reply. Because re-wording fetches no new evidence,
-        # it must not consume a step: the model still finishes and its grounded answer is returned.
-        rounds = [tool_response([{"id": "tu-%d" % index, "name": "get_congestion_summary",
-                                  "input": {}}]) for index in range(MAX_STEPS - 1)]
+    def test_corrective_retry_is_bounded_and_returns_a_relevant_evidence_fallback(self):
         agent, client = self._agent(
-            [rounds[0], text_response("Your ETA is 999 minutes.")]    # rejected -> one retry
-            + rounds[1:]
-            + [text_response("Here is the current traffic status.")])
-        reply = agent.answer("what is going on?")
+            [tool_response([{"id": "summary", "name": "get_congestion_summary",
+                             "input": {}}]),
+             text_response("Your ETA is 999 minutes."),
+             text_response("The area summary is empty.")])
+        reply = agent.answer("What is the current congestion status?")
         self.assertTrue(reply.ok)
-        self.assertEqual(reply.text, "Here is the current traffic status.")
+        self.assertIn("congestion figures", reply.text)
+        self.assertNotEqual(reply.text, "Your ETA is 999 minutes.")
         self.assertNotEqual(reply.text, STEP_LIMIT_REPLY)
-        self.assertEqual(len(client.requests), MAX_STEPS + 1)         # rounds + retry + answer
+        self.assertEqual(len(client.requests), 3)                     # tool, draft, one retry
 
     def test_unknown_tool_is_rejected_safely(self):
         agent, client = self._agent([

@@ -33,11 +33,11 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from webapp.interaction_agent.config import InteractionConfig
 from webapp.interaction_agent.llm import (BedrockConverseProvider, INTENT_TOOL, JOURNEY_ID_RE,
-                                          TOOL_INTENT, ToolCall, build_llm_provider,
+                                          ProviderUnavailable, TOOL_INTENT, ToolCall, build_llm_provider,
                                           detect_followup, detect_intent,
                                           is_contextual_followup, location_argument,
                                           route_arguments)
@@ -69,13 +69,24 @@ PROVIDER_ERROR_REPLY = ("I can't reach the language model right now, so I can't 
 NO_ANSWER_REPLY = ("I couldn't work out an answer to that from the available data. If you name the "
                    "area, journey or route you mean, I can look it up.")
 
+_QUESTION_LIMITATION_FALLBACK = (
+    "I couldn't verify a reliable answer to your current question from the available data.")
+
 STEP_LIMIT_REPLY = ("I couldn't finish looking that up. Please try rephrasing the question.")
-GROUNDING_RETRY_INSTRUCTION = (
-    "Your draft included current traffic or journey claims that are not supported by the tool "
-    "results in this turn. Use the relevant available read-only tool or tools to verify them. "
-    "If the data is missing, stale, unavailable, or insufficient, explain that limitation "
-    "without making the unsupported claim."
-)
+_GROUNDING_RETRY_LIMIT_CHARS = 12000
+_PROMPT_LIST_LIMIT = 10
+_PROMPT_STRING_LIMIT = 2400
+_CONTEXT_REFERENCE_RE = re.compile(
+    r"\b(?:there|it|that|those|these|them|they|same|again|more|either|both)\b|"
+    r"^\s*(?:what|how)\s+about\b|^\s*anything\s+else\b|^\s*(?:and|also)\b",
+    re.IGNORECASE)
+_GROUNDING_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could", "did",
+    "do", "does", "for", "from", "get", "give", "has", "have", "how", "i", "in", "is",
+    "it", "me", "my", "now", "of", "on", "or", "please", "right", "should", "the", "to",
+    "up", "was", "were", "what", "when", "where", "which", "who", "why", "with", "would",
+    "you", "your",
+})
 
 # Nova Lite sometimes emits a private reasoning block before the answer, and sometimes wraps the
 # answer in a <response> block. A reasoning block is dropped WITH its contents (it is the model's
@@ -114,22 +125,29 @@ _FASTEST_CLAIM_RE = re.compile(
     r"\b(?:fastest|quickest|shortest|best|optimal)\s+(?:route|way|option)\b",
     re.IGNORECASE)
 _ROUTE_INCIDENT_CLAIM_RE = re.compile(
-    r"\b(?:incidents?|accidents?|jams?|closures?|hazards?|congestion(?:\s+events?)?|"
+    r"\b(?:incidents?|accidents?|jams?|closures?|hazards?|"
+    r"congestion(?:\s+event(?:s|\(s\))?)?|"
     r"traffic\s+conditions?)\b.{0,90}\b(?:ahead|in\s+front|on\s+(?:the\s+)?"
     r"(?:road|route|way)|affecting\s+(?:your\s+)?(?:route|journey)|"
     r"along\s+(?:your\s+)?(?:route|way))\b|"
     r"\b(?:ahead|in\s+front|on\s+(?:the\s+)?(?:road|route|way)|"
     r"affecting\s+(?:your\s+)?(?:route|journey)|along\s+(?:your\s+)?"
     r"(?:route|way))\b.{0,90}\b(?:incidents?|accidents?|jams?|closures?|"
-    r"hazards?|congestion(?:\s+events?)?|traffic\s+conditions?)\b",
+    r"hazards?|congestion(?:\s+event(?:s|\(s\))?)?|traffic\s+conditions?)\b",
     re.IGNORECASE)
 _CITY_INCIDENT_CLAIM_RE = re.compile(
     r"\b(?:there\s+(?:are|is)|i\s+(?:see|found|can\s+confirm)|"
     r"(?:no|zero|one|two|three|four|five|six|seven|eight|nine|ten)\b|"
     r"(?:reported|open|active|current|resolved))\b.{0,70}\b"
-    r"(?:incidents?|accidents?|jams?|closures?|hazards?|congestion\s+events?)\b|"
-    r"\b(?:incidents?|accidents?|jams?|closures?|hazards?|congestion\s+events?)\b.{0,55}"
+    r"(?:incidents?|accidents?|jams?|closures?|hazards?|"
+    r"congestion\s+event(?:s|\(s\))?)\b|"
+    r"\b(?:incidents?|accidents?|jams?|closures?|hazards?|"
+    r"congestion\s+event(?:s|\(s\))?)\b.{0,55}"
     r"\b(?:are|is|remain|reported|located|open|active|resolved)\b",
+    re.IGNORECASE)
+_CITYWIDE_SCOPE_RE = re.compile(
+    r"\b(?:city[- ]?wide|across\s+(?:the\s+)?city|throughout\s+(?:the\s+)?city|"
+    r"across\s+the\s+whole\s+city|city(?:'s)?\s+wide)\b",
     re.IGNORECASE)
 _SYSTEM_STATUS_CLAIM_RE = re.compile(
     r"\b(?:prediction system|system|model service|forecast service|the model|the service)\b"
@@ -157,19 +175,49 @@ _SOURCE_TOOLS = set(INTENT_TOOL.values()) | {"get_journey"} | set(_ROUTE_SOURCE_
 # scope with the value is what lets grounding tell "about 26 minutes" from "about 26 km/h" and a
 # route count from a city-wide one.
 _METRIC_UNIT = {
-    "delay": "min", "eta": "min", "remaining_eta": "min", "saving": "min",
+    "delay": "min", "eta": "min", "total_eta": "min", "baseline_eta": "min",
+    "achieved_duration": "min", "remaining_eta": "min", "saving": "min",
     "horizon": "min", "distance": "km", "speed": "km/h", "observed_speed": "km/h",
     "forecast_speed": "km/h", "free_flow_speed": "km/h", "progress": "pct",
     "journey_count": "count", "switch_count": "count", "city_incident_count": "count",
-    "active_incident_count": "count", "route_incident_count": "count",
+    "active_incident_count": "count", "severe_incident_count": "count",
+    "moderate_incident_count": "count", "route_incident_count": "count",
+    "route_severe_incident_count": "count", "route_moderate_incident_count": "count",
+    "location_incident_count": "count", "location_severe_incident_count": "count",
+    "location_moderate_incident_count": "count", "area_incident_count": "count",
+    "area_severe_incident_count": "count", "area_moderate_incident_count": "count",
+    "junction_incident_count": "count", "junction_severe_incident_count": "count",
+    "junction_moderate_incident_count": "count",
+    "area_count": "count", "junction_count": "count",
 }
 _METRIC_SCOPE = {
-    "delay": "journey", "eta": "journey", "remaining_eta": "journey", "saving": "route",
+    "delay": "journey", "eta": "journey", "total_eta": "journey",
+    "baseline_eta": "journey", "achieved_duration": "journey",
+    "remaining_eta": "journey", "saving": "route",
     "horizon": "forecast", "distance": "route", "speed": "place", "observed_speed": "observed",
     "forecast_speed": "forecast", "free_flow_speed": "free_flow", "progress": "coverage",
     "journey_count": "city", "switch_count": "journey", "city_incident_count": "city",
-    "active_incident_count": "city", "route_incident_count": "route",
+    "active_incident_count": "city", "severe_incident_count": "city_severe",
+    "moderate_incident_count": "city_moderate", "route_incident_count": "route",
+    "route_severe_incident_count": "route_severe",
+    "route_moderate_incident_count": "route_moderate",
+    "location_incident_count": "location",
+    "location_severe_incident_count": "location_severe",
+    "location_moderate_incident_count": "location_moderate",
+    "area_incident_count": "area", "area_severe_incident_count": "area_severe",
+    "area_moderate_incident_count": "area_moderate",
+    "junction_incident_count": "junction",
+    "junction_severe_incident_count": "junction_severe",
+    "junction_moderate_incident_count": "junction_moderate",
+    "area_count": "area", "junction_count": "junction",
 }
+_LOCAL_INCIDENT_METRICS = frozenset({
+    "location_incident_count", "location_severe_incident_count",
+    "location_moderate_incident_count", "area_incident_count",
+    "area_severe_incident_count", "area_moderate_incident_count",
+    "junction_incident_count", "junction_severe_incident_count",
+    "junction_moderate_incident_count",
+})
 # A content-free, meta reply to a real question -- an offer of help or a bare acknowledgement rather
 # than an answer. Detecting these is the relevance half of grounding: a reply can be factually
 # blameless (it claims nothing) and still fail to address what was asked.
@@ -212,6 +260,11 @@ class GroundingFact:
     source: str = ""
     fresh: bool = True
     journey_id: Optional[str] = None
+    entity: Optional[str] = None
+    entity_aliases: Tuple[str, ...] = ()
+    route_key: Optional[str] = None
+    route_rank: Optional[int] = None
+    horizon_min: Optional[float] = None
 
 
 def _numbers_match(value, supported):
@@ -274,12 +327,8 @@ _PROMPT_DROP_KEYS = frozenset({
 _PROMPT_DROP_WHEN_NUMBER = frozenset({"lat", "lon"})
 
 
-def _compact_for_prompt(value):
-    """A lean copy of a tool result for the provider, without internal ids or raw coordinates.
-
-    This trims the prompt (the same result is re-sent on every model round) without removing any
-    figure an answer or the grounding check can use: the full result is still held in ``results``.
-    """
+def _compact_for_prompt(value, list_limit=_PROMPT_LIST_LIMIT):
+    """Return a bounded provider copy; the complete result remains available to grounding."""
     if isinstance(value, dict):
         compact = {}
         for key, item in value.items():
@@ -288,11 +337,72 @@ def _compact_for_prompt(value):
             if key in _PROMPT_DROP_WHEN_NUMBER and isinstance(item, (int, float)) \
                     and not isinstance(item, bool):
                 continue
-            compact[key] = _compact_for_prompt(item)
+            if isinstance(item, list) and len(item) > list_limit:
+                compact[key] = [_compact_for_prompt(entry, list_limit)
+                                for entry in item[:list_limit]]
+                compact[key + "_omitted_count"] = len(item) - list_limit
+            else:
+                compact[key] = _compact_for_prompt(item, list_limit)
         return compact
     if isinstance(value, list):
-        return [_compact_for_prompt(item) for item in value]
+        return [_compact_for_prompt(item, list_limit) for item in value[:list_limit]]
+    if isinstance(value, str) and len(value) > _PROMPT_STRING_LIMIT:
+        return value[:_PROMPT_STRING_LIMIT] + " [truncated]"
     return value
+
+
+def _normalised_phrase(value):
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold())).strip()
+
+
+def _context_mentions_question(question, context):
+    text = _normalised_phrase(question)
+    if not text:
+        return False
+    for key in ("places", "journey_ids"):
+        for value in (context or {}).get(key) or []:
+            phrase = _normalised_phrase(value)
+            if phrase and re.search(r"(?:^|\s)%s(?:\s|$)" % re.escape(phrase), text):
+                return True
+    selected = _normalised_phrase(_selected_journey_id(context))
+    return bool(selected and re.search(r"(?:^|\s)%s(?:\s|$)" % re.escape(selected), text))
+
+
+def _has_context_reference(question, context):
+    if not context:
+        return False
+    if _context_mentions_question(question, context):
+        return True
+    lowered = str(question or "").lower()
+    if re.search(r"\bare\s+there\b", lowered):
+        lowered = re.sub(r"\bare\s+there\b", " ", lowered)
+    return bool(_CONTEXT_REFERENCE_RE.search(lowered))
+
+
+def _intent_for_turn(question, context=None):
+    """Resolve a short follow-up against its prior subject without carrying stale entities."""
+    intent = detect_intent(question)
+    if (intent == "journey" and context and context.get("last_intent")
+            and context.get("last_intent") != "journey"
+            and _has_context_reference(question, context)
+            and not _journey_scoped_question(question, context)):
+        return context.get("last_intent")
+    return intent
+
+
+def _history_for_question(history, question, context):
+    """Replay recent turns only when the current message actually refers to them."""
+    if not history:
+        return []
+    if route_arguments(question) or location_argument(question):
+        return []
+    if _has_context_reference(question, context):
+        return history
+    pending_route = (context or {}).get("pending_route")
+    if (isinstance(pending_route, dict) and not detect_intent(question)
+            and not route_arguments(question) and _endpoint_answer(question)):
+        return history
+    return []
 
 
 def _selected_journey_id(context):
@@ -380,14 +490,15 @@ def _selected_journey_seed(question, context):
     selected = _selected_journey_id(context)
     if not selected or route_arguments(question) or location_argument(question):
         return None
-    if detect_intent(question) == "journey":
+    if _journey_scoped_question(question, context):
         return "get_journey", {"journey_id": selected}
     if detect_intent(question) is None and _FUTURE_OR_PAST_REFERENCE_RE.search(question or ""):
         return None
-    if detect_followup(question, context) == "journey":
+    if (detect_followup(question, context) == "journey"
+            and _journey_scoped_question(question, context)):
         return "get_journey", {"journey_id": selected}
-    if detect_intent(question) is None and re.search(
-            r"\b(?:it|that|this)\b", question or "", re.IGNORECASE):
+    if (detect_intent(question) is None and _has_context_reference(question, context)
+            and context.get("last_intent") == "journey"):
         return "get_journey", {"journey_id": selected}
     return None
 
@@ -398,24 +509,52 @@ _FUTURE_OR_PAST_REFERENCE_RE = re.compile(
 
 
 def _provider_context(question, context):
-    """Keep useful memory, but do not expose journey context on an unrelated explicit topic."""
+    """Expose only memory that the current turn can reasonably be referring to."""
     if not context:
         return None
-    result = dict(context)
-    if route_arguments(question) or location_argument(question):
-        for key in ("selected_journey_id", "journey_ids", "places", "last_intent"):
-            result.pop(key, None)
-    elif detect_intent(question) not in (None, "journey"):
-        keys = ["selected_journey_id", "journey_ids", "last_intent"]
-        if detect_intent(question) != "alternatives":
-            keys.append("places")
-        for key in keys:
-            result.pop(key, None)
-    elif detect_intent(question) == "journey":
-        result.pop("places", None)
-    elif _FUTURE_OR_PAST_REFERENCE_RE.search(question or ""):
-        for key in ("selected_journey_id", "journey_ids"):
-            result.pop(key, None)
+    result = {}
+    intent = _intent_for_turn(question, context)
+    referenced = _has_context_reference(question, context)
+    explicit_route = bool(route_arguments(question))
+    explicit_place = location_argument(question)
+    pending_route = (context.get("pending_route")
+                     if isinstance(context.get("pending_route"), dict) else None)
+    route_clarification = bool(
+        pending_route and not intent and not explicit_route and _endpoint_answer(question))
+    explicit_journey = bool(_journey_scoped_question(question, context))
+
+    if explicit_route:
+        pass
+    elif explicit_journey:
+        if context.get("last_intent") == "journey" or _selected_journey_id(context):
+            result["last_intent"] = "journey"
+        if context.get("journey_ids"):
+            result["journey_ids"] = context["journey_ids"]
+        if _selected_journey_id(context):
+            result["selected_journey_id"] = _selected_journey_id(context)
+    elif route_clarification:
+        result["pending_route"] = pending_route
+        if context.get("places"):
+            result["places"] = context["places"]
+    elif referenced:
+        if context.get("last_intent"):
+            result["last_intent"] = context["last_intent"]
+        if context.get("places"):
+            if explicit_place:
+                result["places"] = [explicit_place]
+            else:
+                result["places"] = context["places"]
+        if (context.get("last_intent") == "journey"
+                and context.get("journey_ids") and not explicit_place):
+            result["journey_ids"] = context["journey_ids"]
+            if _selected_journey_id(context):
+                result["selected_journey_id"] = _selected_journey_id(context)
+    elif explicit_place:
+        result["places"] = [explicit_place]
+
+    if (referenced or explicit_journey or route_clarification) \
+            and context.get("last_answer_grounded") is False:
+        result["last_answer_grounded"] = False
     return result or None
 
 
@@ -543,7 +682,7 @@ def _pending_route_update(question, invocations, results):
     return "set", {"origin": origin, "destination": destination, "unresolved": unresolved}
 
 
-def _tool_fallback(results, preferred_tools=None, question=None):
+def _tool_fallback(results, preferred_tools=None, question=None, context=None):
     """Return one concise fallback drawn from the tool that best fits this question.
 
     It speaks with a single voice: it uses the result of the tool the question was about and returns
@@ -581,21 +720,110 @@ def _tool_fallback(results, preferred_tools=None, question=None):
         return "I couldn't retrieve current traffic evidence for that location."
     if route_arguments(question):
         return "I couldn't retrieve a current route estimate for that origin and destination."
-    if detect_intent(question or "") == "system":
+    intent = _intent_for_turn(question or "", context)
+    if intent == "system":
         return "I couldn't confirm the prediction system's current status."
-    if detect_intent(question or "") == "journey":
+    if intent == "journey":
         return "I couldn't retrieve current evidence for the monitored journey."
     return NO_ANSWER_REPLY
 
 
-def _fallback_tools_for_question(question, preferred_tools):
+def _fallback_response_supported(text, question, results, context=None, allowed_tools=None):
+    """Check that a deterministic fallback comes from a current, question-relevant tool result."""
+    if text in (NO_ANSWER_REPLY, _QUESTION_LIMITATION_FALLBACK):
+        return bool(str(question or "").strip())
+    if (location_argument(question)
+            and "traffic evidence for that location" in str(text).casefold()):
+        return True
+    if (route_arguments(question)
+            and "route estimate for that origin and destination" in str(text).casefold()):
+        return True
+    allowed = set(allowed_tools or _fallback_tools_for_question(question, [], context))
+    matching = [result for result in results or [] if result.get("tool") in allowed]
+    if not matching:
+        return False
+    if (_ROUTE_INCIDENT_CLAIM_RE.search(text or "")
+            and _route_specific_incident_question(question)
+            and any(result.get("tool") in _JOURNEY_EVIDENCE_TOOLS for result in matching)
+            and not _unsupported_route_incident_claim(text, results)):
+        return True
+    if (_ALTERNATIVE_CLAIM_RE.search(text or "")
+            and _alternative_route_fallback(results) == text):
+        return True
+    for result in matching:
+        if (result.get("tool") == "get_areas_to_avoid"
+                and _areas_to_avoid_fallback(result) == text):
+            return True
+    if (_route_specific_incident_question(question)
+            and "stale" in str(text).casefold()
+            and "incident" in str(text).casefold()
+            and any(result.get("tool") in _JOURNEY_EVIDENCE_TOOLS
+                    and result.get("availability") == "stale" for result in matching)):
+        return True
+    for result in matching:
+        headline = str(result.get("headline") or "")
+        details = [str(item) for item in (result.get("details") or [])]
+        if text == headline or text in details:
+            return True
+        if result.get("availability") not in ("live", "empty") or not result.get("ok", True):
+            continue
+        if ("multiple active journeys" in text.casefold()
+                and result.get("tool") in _JOURNEY_EVIDENCE_TOOLS):
+            data = result.get("data") or {}
+            records = ([data["journey"]] if isinstance(data.get("journey"), dict) else
+                       data.get("journeys") or data.get("decisions") or [])
+            active = [item for item in records
+                      if isinstance(item, dict) and item.get("journey_state") == "active"
+                      and not item.get("stale")]
+            if len(active) > 1:
+                return True
+
+        evidence, numbers, _, _, _, _, _, facts = _result_evidence([result])
+        supported = True
+        for match in _NUMBER_RE.finditer(text):
+            try:
+                value = float(match.group(0).rstrip("%"))
+            except ValueError:
+                supported = False
+                break
+            if not any(_numbers_match(value, number) for number in numbers):
+                supported = False
+                break
+            metric = _numeric_metric(text, match.start(), match.end())
+            sentence = _claim_sentence(text, match.start(), match.end())
+            if metric and not _metric_facts_support(
+                    value, metric, facts, question, _selected_journey_id(context),
+                    sentence, context):
+                supported = False
+                break
+            if not metric and not _untyped_facts_support(
+                    value, facts, question, _selected_journey_id(context), sentence, context):
+                supported = False
+                break
+        if not supported:
+            continue
+        if any(term in text.casefold() and term not in evidence for term in
+               ("heavy", "moderate", "free-flow", "congested", "blocked", "incident")):
+            continue
+        if any(match.group(1).casefold() not in evidence
+               for match in _ROUTE_NAME_RE.finditer(text)):
+            continue
+        return True
+    return False
+
+
+def _fallback_tools_for_question(question, preferred_tools, context=None):
     """Prefer evidence sources for the latest topic over tools called for other context."""
     route = route_arguments(question)
     if route:
         return ["plan_route"]
     if location_argument(question):
         return ["get_location_traffic"]
-    intent = detect_intent(question or "")
+    if (_route_specific_incident_question(question)
+            and ("get_incidents" in (preferred_tools or [])
+                 or _intent_for_turn(question, context) == "incidents")):
+        return ["get_journey", "get_journeys", "get_incidents"]
+    intent = _intent_for_turn(question or "", context)
     if intent == "system":
         return ["get_system_status"]
     if intent == "journey":
@@ -611,6 +839,60 @@ def _fallback_tools_for_question(question, preferred_tools):
     return list(preferred_tools or [])
 
 
+def _areas_to_avoid_fallback(result):
+    availability = result.get("availability")
+    headline = str(result.get("headline") or "").strip()
+    if availability != "live":
+        return headline or "I can't confirm current areas to avoid."
+    data = result.get("data") or {}
+    heavy_areas = [
+        str(item.get("area")).strip()
+        for item in data.get("heavy_areas") or []
+        if isinstance(item, dict) and item.get("area")
+    ]
+    incident_lines = []
+    for event in data.get("incidents") or []:
+        if not isinstance(event, dict):
+            continue
+        severity = (event.get("severity_class")
+                    or str(event.get("severity") or "").casefold())
+        severity_label = {
+            "high": "high-severity", "heavy": "high-severity",
+            "moderate": "moderate-severity", "medium": "moderate-severity",
+        }.get(severity)
+        if not severity_label:
+            continue
+        area = str(event.get("area") or "").strip()
+        junction_names = list(dict.fromkeys(
+            str(item.get("name")).strip()
+            for item in event.get("affected_junctions") or []
+            if isinstance(item, dict) and item.get("name")))
+        if not junction_names and event.get("anchor_name"):
+            junction_names = [str(event["anchor_name"]).strip()]
+        if junction_names:
+            location = "junction(s) %s" % ", ".join(junction_names[:4])
+            if area:
+                location += " in area %s" % area
+            incident_lines.append("%s incident at %s" % (severity_label, location))
+        elif area:
+            incident_lines.append("%s incident in area %s" % (severity_label, area))
+
+    parts = []
+    if heavy_areas:
+        count = data.get("area_count")
+        shown = ", ".join(heavy_areas[:5])
+        extra = (count - min(len(heavy_areas), 5)
+                 if isinstance(count, int) and count > min(len(heavy_areas), 5) else 0)
+        if extra:
+            shown += ", and %d more" % extra
+        parts.append("Current heavy-congestion areas: %s." % shown)
+    if incident_lines:
+        parts.append("Reported incident locations: %s." % "; ".join(incident_lines[:4]))
+    if parts:
+        return " ".join(parts)
+    return headline or "No named areas or junctions are available in the current result."
+
+
 def _tool_result_fallback(result):
     if not result.get("ok", True):
         return "I couldn't retrieve that information right now."
@@ -618,6 +900,8 @@ def _tool_result_fallback(result):
     tool = result.get("tool")
     availability = result.get("availability")
     data = result.get("data") or {}
+    if tool == "get_areas_to_avoid":
+        return _areas_to_avoid_fallback(result)
     # On-demand route/place tools already phrase their own outcome -- a plan, a comparison, an
     # "I couldn't find that place", an unsupported-horizon note or an unavailability note -- so the
     # headline is returned as-is rather than being replaced by a generic source message.
@@ -638,6 +922,8 @@ def _tool_result_fallback(result):
         return "That data has not been published yet."
     if availability == "unavailable":
         return str(result.get("headline") or "That source is unavailable right now.")
+    if tool == "get_incidents":
+        return _incident_result_fallback(result)
 
     if tool in ("get_journey", "get_journeys", "get_route_recommendations"):
         if tool == "get_route_recommendations":
@@ -688,6 +974,164 @@ def _tool_result_fallback(result):
     return headline
 
 
+def _incident_result_fallback(result):
+    data = result.get("data") or {}
+    events_value = data.get("events")
+    events = events_value if isinstance(events_value, list) else []
+    count = data.get("event_count")
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        if not isinstance(events_value, list):
+            headline = str(result.get("headline") or "").strip()
+            details = result.get("details") or []
+            if headline and details:
+                return headline + " " + str(details[0])
+            return headline or NO_ANSWER_REPLY
+        count = len(events)
+    if count == 0:
+        line = "No congestion events are currently reported in the citywide feed."
+    elif count is not None:
+        noun = "event" if count == 1 else "events"
+        line = ("There %s %d congestion %s reported in the citywide feed."
+                % ("is" if count == 1 else "are", count, noun))
+    else:
+        line = str(result.get("headline") or NO_ANSWER_REPLY)
+
+    named_events = []
+    for event in events[:4] if isinstance(events, list) else []:
+        if not isinstance(event, dict):
+            continue
+        parts = []
+        if event.get("area"):
+            parts.append("area %s" % event["area"])
+        if event.get("anchor_name"):
+            parts.append("junction %s" % event["anchor_name"])
+        if event.get("road_name"):
+            parts.append("road %s" % event["road_name"])
+        severity = str(event.get("severity_class") or event.get("severity") or "").strip()
+        if severity:
+            parts.append("severity %s" % severity)
+        if parts:
+            named_events.append(", ".join(parts))
+    if named_events:
+        line += " Reported locations and severity: %s." % "; ".join(named_events)
+    return line
+
+
+def _retry_results_for_question(question, results, context=None, invocations=None):
+    """Keep only evidence with a current-turn relationship to the question."""
+    facts = _result_evidence(results)[-1] if results else []
+    question_tokens = _content_tokens(question)
+    question_entities = _entity_labels_in_text(question, facts)
+    if not question_entities and context and _has_context_reference(question, context):
+        question_entities = _entity_labels_in_text(
+            " ".join(str(item) for item in context.get("places") or []), facts)
+    selected = []
+    indexed = list(enumerate(results or []))
+    invocation_by_index = {}
+    if invocations is not None:
+        latest_by_call = {}
+        for index, (result, invocation) in enumerate(zip(results or [], invocations)):
+            invocation_by_index[index] = invocation
+            key = (invocation.name,
+                   json.dumps(invocation.arguments, sort_keys=True, default=str))
+            latest_by_call[key] = index
+        latest_indices = set(latest_by_call.values())
+        indexed = [(index, result) for index, result in indexed
+                   if index in latest_indices]
+
+    for index, result in indexed:
+        tool = str(result.get("tool") or "")
+        if route_arguments(question) and tool in ("plan_route", "suggest_departure"):
+            relevant = True
+        elif location_argument(question) and tool == "get_location_traffic":
+            relevant = True
+        elif _journey_scoped_question(question, context) and tool in _JOURNEY_EVIDENCE_TOOLS:
+            relevant = True
+        else:
+            result_text = " ".join(
+                [tool.replace("_", " "), str(result.get("headline") or "")]
+                + [str(item) for item in (result.get("details") or [])])
+            labels = {
+                _normalised_phrase(label)
+                for fact in facts if fact.source == tool
+                for label in ((fact.entity,) + fact.entity_aliases) if label
+            }
+            relevant = bool(
+                (question_tokens & _content_tokens(result_text))
+                or (question_entities and question_entities & labels))
+        if relevant:
+            selected_result = dict(result)
+            invocation = invocation_by_index.get(index)
+            if invocation is not None:
+                selected_result["_tool_arguments"] = dict(invocation.arguments)
+            selected.append(selected_result)
+    return selected
+
+
+def _grounding_retry_prompt(question, draft, reasons, results, context=None,
+                            allow_tool_calls=False):
+    """Restate the current request with bounded, relevant evidence for a no-tools retry."""
+    relevant = results or []
+    evidence = []
+    seen = set()
+    for result in relevant:
+        item = {
+            "tool": result.get("tool"),
+            "availability": result.get("availability"),
+            "headline": result.get("headline"),
+            "details": list(result.get("details") or [])[:3],
+            "data": result.get("data") or {},
+        }
+        if isinstance(result.get("_tool_arguments"), dict):
+            item["arguments"] = result["_tool_arguments"]
+        fingerprint = json.dumps(item, sort_keys=True, default=str)
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        evidence.append(item)
+
+    evidence_json = "[]"
+    for list_limit in (_PROMPT_LIST_LIMIT, 5, 3, 1):
+        compact = [_compact_for_prompt(item, list_limit) for item in evidence]
+        evidence_json = json.dumps(compact, sort_keys=True, default=str)
+        if len(evidence_json) <= _GROUNDING_RETRY_LIMIT_CHARS:
+            break
+    if len(evidence_json) > _GROUNDING_RETRY_LIMIT_CHARS:
+        reduced = [{
+                "tool": item.get("tool"),
+                "availability": item.get("availability"),
+                "headline": str(item.get("headline") or "")[:500],
+                "details": [str(detail)[:500] for detail in item.get("details") or []][:1],
+                "data": {"omitted": True, "reason": "retry evidence size limit"},
+            } for item in evidence]
+        while reduced:
+            evidence_json = json.dumps(
+                {"results": reduced, "omitted_result_count": len(evidence) - len(reduced)},
+                sort_keys=True, default=str)
+            if len(evidence_json) <= _GROUNDING_RETRY_LIMIT_CHARS:
+                break
+            reduced.pop()
+        if not reduced:
+            evidence_json = json.dumps({
+                "results": [], "omitted_result_count": len(evidence),
+                "omitted": "evidence exceeded retry size limit",
+            })
+    reason_text = ", ".join(dict.fromkeys(reasons or [])) or "answer_does_not_address_question"
+    rejected_draft = str(draft or "")[:800]
+    return (
+        "Current user question (answer this request first): %s\n"
+        "Validation feedback: %s. Revise the rejected draft below using the verified "
+        "current-turn evidence. Do not repeat unsupported claims. %s\n"
+        "Rejected draft: %s\n"
+        "Verified tool evidence (JSON): %s"
+        % (str(question or ""), reason_text,
+           ("If evidence is missing, use only the necessary read-only tool."
+            if allow_tool_calls else
+            "Do not request more tools; if this evidence is insufficient, state that limitation."),
+           rejected_draft, evidence_json)
+    )
+
+
 def _result_evidence(results):
     """Return the evidence, the structured facts and the journey signals a turn produced.
 
@@ -698,42 +1142,72 @@ def _result_evidence(results):
     """
     evidence_parts = []
     numbers = set()
-    typed_numbers = {"delay": set(), "eta": set(), "remaining_eta": set(),
+    typed_numbers = {"delay": set(), "eta": set(), "total_eta": set(),
+                     "baseline_eta": set(), "achieved_duration": set(),
+                     "remaining_eta": set(),
                      "saving": set(), "distance": set(),
                      "speed": set(), "progress": set(), "horizon": set(),
                      "observed_speed": set(), "forecast_speed": set(),
                      "free_flow_speed": set(),
                      "journey_count": set(), "switch_count": set(),
                      "city_incident_count": set(), "active_incident_count": set(),
-                     "route_incident_count": set()}
+                     "severe_incident_count": set(), "moderate_incident_count": set(),
+                     "route_incident_count": set(), "route_severe_incident_count": set(),
+                     "route_moderate_incident_count": set(),
+                     "location_incident_count": set(),
+                     "location_severe_incident_count": set(),
+                     "location_moderate_incident_count": set(),
+                     "area_incident_count": set(), "area_severe_incident_count": set(),
+                     "area_moderate_incident_count": set(),
+                     "junction_incident_count": set(),
+                     "junction_severe_incident_count": set(),
+                     "junction_moderate_incident_count": set(),
+                     "area_count": set(), "junction_count": set()}
     facts = []
     journey_ids = set()
     statuses = set()
     has_recommendation = False
     has_journey_result = False
 
-    def record(metric, value, source, fresh, journey_id=None):
+    def record(metric, value, source, fresh, journey_id=None, entity=None,
+               entity_aliases=(), route_key=None, route_rank=None, horizon_min=None):
         value = float(value)
-        typed_numbers[metric].add(value)
+        if metric in typed_numbers:
+            typed_numbers[metric].add(value)
         facts.append(GroundingFact(metric=metric, value=value, unit=_METRIC_UNIT.get(metric, ""),
                                    scope=_METRIC_SCOPE.get(metric, metric), source=source,
-                                   fresh=fresh, journey_id=journey_id))
+                                   fresh=fresh, journey_id=journey_id, entity=entity,
+                                   entity_aliases=tuple(entity_aliases), route_key=route_key,
+                                   route_rank=route_rank, horizon_min=horizon_min))
 
-    def collect_numbers(value, key="", source="", fresh=True, journey_id=None):
+    def place_name(value):
+        if isinstance(value, dict):
+            value = value.get("name") or value.get("label")
+        return str(value).strip() if value else None
+
+    def collect_numbers(value, key="", source="", fresh=True, journey_id=None,
+                        entity=None, entity_aliases=(), route_key=None, route_rank=None,
+                        horizon_min=None):
         if isinstance(value, bool) or value is None:
             return
         if isinstance(value, (int, float)):
             numbers.add(float(value))
             metric = {
                 "eta_delta_min": "delay", "delay_min": "delay",
-                "eta_min": "eta", "total_eta_min": "eta", "baseline_eta_min": "eta",
+                "eta_min": "eta", "total_eta_min": "total_eta",
+                "baseline_eta_min": "baseline_eta",
                 "remaining_eta_min": "remaining_eta",
-                "achieved_total_min": "eta", "gain_min": "saving", "gain_pct": "saving",
+                "achieved_total_min": "achieved_duration",
+                "gain_min": "saving", "gain_pct": "saving",
                 "progress_pct": "progress", "forecast_horizon_min": "horizon",
                 "journey_count": "journey_count", "switch_count": "switch_count",
                 "event_count": "city_incident_count",
                 "active_count": "active_incident_count",
+                "severe_incident_count": "severe_incident_count",
+                "moderate_incident_count": "moderate_incident_count",
+                "area_count": "area_count",
                 "incidents_ahead": "route_incident_count",
+                "affected_junction_count": "junction_count",
                 "total_length_km": "distance", "remaining_km": "distance",
                 "turn_off_after_km": "distance",
                 "avg_current_speed_kmh": "observed_speed",
@@ -751,16 +1225,76 @@ def _result_evidence(results):
                 "incident_count": "route_incident_count",
             }.get(key)
             if metric:
-                record(metric, value, source, fresh, journey_id)
+                if key == "incident_count":
+                    if source in ("plan_route", "suggest_departure"):
+                        metric = "route_incident_count"
+                    elif source == "get_location_traffic":
+                        metric = "location_incident_count"
+                    else:
+                        metric = "city_incident_count"
+                record(metric, value, source, fresh, journey_id, entity, entity_aliases,
+                       route_key, route_rank, horizon_min)
                 if metric in ("observed_speed", "forecast_speed", "free_flow_speed"):
                     typed_numbers["speed"].add(float(value))
+            else:
+                record("untyped", value, source, fresh, journey_id, entity, entity_aliases,
+                       route_key, route_rank, horizon_min)
         elif isinstance(value, dict):
             current_journey_id = str(value.get("journey_id") or journey_id or "") or None
+            current_entity = entity
+            aliases = list(entity_aliases)
+            place = place_name(value.get("place"))
+            if place:
+                current_entity = place
+                aliases.append(place)
+            area = place_name(value.get("area"))
+            if area:
+                aliases.append(area)
+                if current_entity is None:
+                    current_entity = area
+            for name_key in ("anchor_name", "junction_name", "road_name"):
+                name = place_name(value.get(name_key))
+                if name:
+                    aliases.append(name)
+                    if current_entity is None:
+                        current_entity = name
+            if ("junction_id" in value or "anchor_junction_id" in value) and value.get("name"):
+                name = str(value["name"]).strip()
+                aliases.append(name)
+                if current_entity is None:
+                    current_entity = name
+            origin = place_name(value.get("origin"))
+            destination = place_name(value.get("destination"))
+            current_route_key = route_key
+            if origin and destination:
+                current_route_key = "%s>%s" % (
+                    _normalised_phrase(origin), _normalised_phrase(destination))
+                aliases.extend((origin, destination))
+                if current_entity is None:
+                    current_entity = "%s to %s" % (origin, destination)
+            current_route_rank = route_rank
+            if value.get("rank") is not None:
+                try:
+                    current_route_rank = int(value["rank"])
+                except (TypeError, ValueError):
+                    pass
+            current_horizon = horizon_min
+            for horizon_key in ("horizon_min", "forecast_horizon_min",
+                                "predicted_speed_horizon_min"):
+                horizon = value.get(horizon_key)
+                if isinstance(horizon, (int, float)) and not isinstance(horizon, bool):
+                    current_horizon = float(horizon)
+                    break
+            unique_aliases = tuple(dict.fromkeys(
+                item for item in aliases if item and len(_normalised_phrase(item)) >= 3))
             for item_key, item in value.items():
-                collect_numbers(item, str(item_key), source, fresh, current_journey_id)
+                collect_numbers(item, str(item_key), source, fresh, current_journey_id,
+                                current_entity, unique_aliases, current_route_key,
+                                current_route_rank, current_horizon)
         elif isinstance(value, (list, tuple)):
             for item in value:
-                collect_numbers(item, key, source, fresh, journey_id)
+                collect_numbers(item, key, source, fresh, journey_id, entity,
+                                entity_aliases, route_key, route_rank, horizon_min)
         elif isinstance(value, str):
             for match in _NUMBER_RE.finditer(value):
                 try:
@@ -768,8 +1302,8 @@ def _result_evidence(results):
                     numbers.add(number)
                     if key == "rationale":
                         metric = _numeric_metric(value, match.start(), match.end())
-                        if metric:
-                            record(metric, number, source, fresh, journey_id)
+                        record(metric or "untyped", number, source, fresh, journey_id,
+                               entity, entity_aliases, route_key, route_rank, horizon_min)
                 except ValueError:
                     continue
 
@@ -806,7 +1340,95 @@ def _result_evidence(results):
                 if isinstance(item, dict) and not item.get("stale")
             ]
         evidence_parts.append(str(evidence_data))
-        collect_numbers(evidence_data, source=tool, fresh=fresh)
+        place_aliases = []
+        place = evidence_data.get("place")
+        if isinstance(place, dict):
+            place_aliases.extend(str(place[key]).strip() for key in ("name", "area")
+                                 if place.get(key))
+        collect_numbers(evidence_data, source=tool, fresh=fresh,
+                        entity_aliases=tuple(place_aliases))
+
+        incident_events = (evidence_data.get("events") or evidence_data.get("incidents")
+                           or [])
+        def event_severity(event):
+            value = str(event.get("severity_class") or event.get("severity") or "").lower()
+            if value in ("high", "heavy", "severe", "critical"):
+                return "severe"
+            if value in ("moderate", "medium"):
+                return "moderate"
+            return None
+
+        if (tool in ("get_incidents", "get_location_traffic", "get_areas_to_avoid")
+                and isinstance(incident_events, list)):
+            grouped = {
+                "area": {},
+                "junction": {},
+            }
+
+            def increment(group, label, severity):
+                if not label:
+                    return
+                label = str(label).strip()
+                item = grouped[group].setdefault(
+                    label, {"total": 0, "severe": 0, "moderate": 0})
+                item["total"] += 1
+                if severity:
+                    item[severity] += 1
+
+            for event in incident_events:
+                if not isinstance(event, dict):
+                    continue
+                severity = event_severity(event)
+                increment("area", event.get("area"), severity)
+                junction_names = [event.get("anchor_name")]
+                junction_names.extend(
+                    item.get("name") for item in event.get("affected_junctions") or []
+                    if isinstance(item, dict))
+                for name in set(str(item).strip() for item in junction_names if item):
+                    increment("junction", name, severity)
+
+            complete_group_totals = tool in ("get_incidents", "get_location_traffic")
+            for scope, groups in grouped.items():
+                for label, counts in groups.items():
+                    aliases = tuple(dict.fromkeys((label,) + tuple(place_aliases)))
+                    for severity in ("total", "severe", "moderate"):
+                        if severity == "total" and not complete_group_totals:
+                            continue
+                        metric_suffix = ("incident_count" if severity == "total"
+                                         else "%s_incident_count" % severity)
+                        metric = "%s_%s" % (scope, metric_suffix)
+                        value = counts[severity]
+                        numbers.add(float(value))
+                        record(metric, value, tool, fresh, entity=label,
+                               entity_aliases=aliases)
+
+            if tool == "get_location_traffic":
+                place_entity = place.get("name") if isinstance(place, dict) else None
+                location_aliases = tuple(dict.fromkeys(place_aliases))
+                for severity in ("severe", "moderate"):
+                    count = sum(1 for event in incident_events
+                                if isinstance(event, dict)
+                                and event_severity(event) == severity)
+                    numbers.add(float(count))
+                    record("location_%s_incident_count" % severity, count, tool, fresh,
+                           entity=place_entity, entity_aliases=location_aliases)
+        elif (tool in ("plan_route", "suggest_departure")
+              and isinstance(incident_events, list)):
+            origin = place_name(evidence_data.get("origin"))
+            destination = place_name(evidence_data.get("destination"))
+            route_key = ("%s>%s" % (_normalised_phrase(origin),
+                                    _normalised_phrase(destination))
+                         if origin and destination else None)
+            route_aliases = tuple(item for item in (origin, destination) if item)
+            for severity in ("severe", "moderate"):
+                count = sum(1 for event in incident_events
+                            if isinstance(event, dict) and event_severity(event) == severity)
+                numbers.add(float(count))
+                record("route_%s_incident_count" % severity, count, tool, fresh,
+                       entity=("%s to %s" % (origin, destination)
+                               if origin and destination else None),
+                       entity_aliases=route_aliases, route_key=route_key)
+
         for key in ("journey",):
             item = evidence_data.get(key)
             if isinstance(item, dict):
@@ -835,14 +1457,7 @@ def _result_evidence(results):
             numbers.add(float(match.group(0).rstrip("%")))
         except ValueError:
             continue
-    # An incident count is a real number whichever scope the sentence attaches it to; scope
-    # correctness is enforced by the dedicated route/city incident classifiers, so a count that
-    # the data supports is accepted under any of the three incident metrics.
-    incident_counts = (typed_numbers["route_incident_count"]
-                       | typed_numbers["city_incident_count"]
-                       | typed_numbers["active_incident_count"])
-    for bucket in ("route_incident_count", "city_incident_count", "active_incident_count"):
-        typed_numbers[bucket] |= incident_counts
+    facts = list(dict.fromkeys(facts))
     return (evidence, numbers, typed_numbers, journey_ids, statuses, has_recommendation,
             has_journey_result, facts)
 
@@ -864,32 +1479,101 @@ _HORIZON_COVER_RE = re.compile(
     re.IGNORECASE)
 
 
-def _numeric_metric(text, number_start, number_end):
+def _incident_scope_metric(metric, text, question=None, facts=None, context=None):
+    if (_CITYWIDE_SCOPE_RE.search(text or "")
+            or _CITYWIDE_SCOPE_RE.search(question or "")):
+        return metric
+    severity_suffix = ("severe_incident_count" if metric == "severe_incident_count"
+                       else "moderate_incident_count"
+                       if metric == "moderate_incident_count" else "incident_count")
+    scope_text = "%s %s" % (text or "", question or "")
+    explicit_scope = None
+    if re.search(r"\bjunctions?\b", scope_text, re.IGNORECASE):
+        explicit_scope = "junction"
+    elif re.search(r"\bareas?\b", scope_text, re.IGNORECASE):
+        explicit_scope = "area"
+    elif location_argument(text or "") or location_argument(question or ""):
+        explicit_scope = "location"
+    if explicit_scope:
+        requested_metric = "%s_%s" % (explicit_scope, severity_suffix)
+    else:
+        requested_metric = metric
+    local_facts = [fact for fact in facts or []
+                   if fact.metric in _LOCAL_INCIDENT_METRICS and fact.fresh]
+    if not local_facts:
+        return requested_metric
+    labels = _entity_labels_in_text(text or "", local_facts)
+    if not labels:
+        labels = _entity_labels_in_text(question or "", local_facts)
+    if not labels and context and _has_context_reference(question or "", context):
+        labels = _entity_labels_in_text(
+            " ".join(str(item) for item in context.get("places") or []), local_facts)
+    if not labels:
+        return metric
+    matching = [fact for fact in local_facts if _fact_matches_labels(fact, labels)]
+    if not matching:
+        return requested_metric
+    if explicit_scope:
+        if any(fact.metric == requested_metric for fact in matching):
+            return requested_metric
+
+    scopes = {
+        "location": "location_%s" % severity_suffix,
+        "area": "area_%s" % severity_suffix,
+        "junction": "junction_%s" % severity_suffix,
+    }
+    candidates = [fact for fact in matching if fact.metric in scopes.values()]
+    if not candidates:
+        return metric
+
+    def specificity(fact):
+        aliases = (fact.entity,) + fact.entity_aliases
+        return max((len(_normalised_phrase(alias).split())
+                    for alias in aliases if _normalised_phrase(alias) in labels), default=0)
+
+    most_specific = max(specificity(fact) for fact in candidates)
+    candidates = [fact for fact in candidates if specificity(fact) == most_specific]
+    if any(fact.metric == scopes["location"] for fact in candidates):
+        return scopes["location"]
+    return candidates[0].metric
+
+
+def _numeric_metric(text, number_start, number_end, question=None, facts=None, context=None):
     before = text[:number_start].lower()
     after = text[number_end:].lower()
     nearby = before[-24:] + " " + after[:24]
     number_text = text[number_start:number_end]
-    if re.match(r"\s*(?:km/h|mph)\b", after):
-        speed_labels = (
+    if (number_text.startswith("+")
+            and re.match(r"\s*(?:min|minute)s?\b", after)):
+        return "horizon"
+
+    def nearby_speed_metric():
+        left = before[-80:]
+        separators = list(re.finditer(r"\b(?:vs\.?|versus)\b", left))
+        if separators:
+            left = left[separators[-1].end():]
+        right = after[:80]
+        separators = list(re.finditer(r"\b(?:vs\.?|versus)\b", right))
+        if separators:
+            right = right[:separators[0].start()]
+        right = re.split(r"[,;.!?\n]", right, maxsplit=1)[0]
+        labels = (
             ("observed_speed", r"\b(?:observed|current|tomtom)\b"),
             ("forecast_speed", r"\b(?:forecast|predicted|dcrnn)\b"),
             ("free_flow_speed", r"\bfree[- ]flow\b"),
         )
-        preceding_labels = [
-            (match.start(), metric)
-            for metric, pattern in speed_labels
-            for match in re.finditer(pattern, before[-80:])
+        candidates = [
+            (len(left) - match.end(), metric)
+            for metric, pattern in labels for match in re.finditer(pattern, left)
         ]
-        if preceding_labels:
-            return max(preceding_labels)[1]
-        following_labels = [
+        candidates.extend(
             (match.start(), metric)
-            for metric, pattern in speed_labels
-            for match in re.finditer(pattern, after[:32])
-        ]
-        if following_labels:
-            return min(following_labels)[1]
-        return "speed"
+            for metric, pattern in labels for match in re.finditer(pattern, right)
+        )
+        return min(candidates)[1] if candidates else "speed"
+
+    if re.match(r"\s*(?:km/h|mph)\b", after):
+        return nearby_speed_metric()
     if re.match(r"\s*(?:km|kilomet(?:er|re)s?|miles?)\b", after):
         return "distance"
     if (re.search(r"\b(?:delay|delayed|late|behind|later|earlier)\b", nearby)
@@ -902,17 +1586,57 @@ def _numeric_metric(text, number_start, number_end):
         return "progress"
     incident_context = before[-80:] + " " + after[:80]
     if re.search(r"\b(?:incident|accident|jam|closure|hazard)s?\b", nearby):
-        if re.search(r"\b(?:ahead|route|journey|path|in\s+front|on\s+the\s+road)\b",
-                     incident_context):
+        on_route = bool(re.search(
+            r"\b(?:ahead|route|journey|path|in\s+front|on\s+the\s+road)\b",
+            incident_context))
+        if on_route and re.search(r"\b(?:severe|high[- ]severity)\b", incident_context):
+            return "route_severe_incident_count"
+        if on_route and re.search(r"\bmoderate\b", incident_context):
+            return "route_moderate_incident_count"
+        if on_route:
             return "route_incident_count"
-        if re.search(r"\bactive\b", incident_context):
-            return "active_incident_count"
-        return "city_incident_count"
-    if re.search(r"\bcongestion\s+events?\b", nearby):
-        if re.search(r"\b(?:ahead|route|journey|path|in\s+front|on\s+the\s+road)\b",
-                     incident_context):
+        if re.search(r"\b(?:severe|high[- ]severity)\b", incident_context):
+            metric = "severe_incident_count"
+        elif re.search(r"\bmoderate\b", incident_context):
+            metric = "moderate_incident_count"
+        elif re.search(r"\bactive\b", incident_context):
+            metric = "active_incident_count"
+        else:
+            metric = "city_incident_count"
+        if metric in ("city_incident_count", "active_incident_count",
+                      "severe_incident_count", "moderate_incident_count"):
+            return _incident_scope_metric(
+                metric, _claim_sentence(text, number_start, number_end),
+                question, facts, context)
+        return metric
+    if re.search(r"\bcongestion\s+event(?:s|\(s\))?\b", nearby):
+        on_route = bool(re.search(
+            r"\b(?:ahead|route|journey|path|in\s+front|on\s+the\s+road)\b",
+            incident_context))
+        if on_route and re.search(r"\b(?:severe|high[- ]severity)\b", incident_context):
+            return "route_severe_incident_count"
+        if on_route and re.search(r"\bmoderate\b", incident_context):
+            return "route_moderate_incident_count"
+        if on_route:
             return "route_incident_count"
-        return "city_incident_count"
+        if re.search(r"\b(?:severe|high[- ]severity)\b", incident_context):
+            metric = "severe_incident_count"
+        elif re.search(r"\bmoderate\b", incident_context):
+            metric = "moderate_incident_count"
+        elif re.search(r"\bactive\b", incident_context):
+            metric = "active_incident_count"
+        else:
+            metric = "city_incident_count"
+        if metric in ("city_incident_count", "active_incident_count",
+                      "severe_incident_count", "moderate_incident_count"):
+            return _incident_scope_metric(
+                metric, _claim_sentence(text, number_start, number_end),
+                question, facts, context)
+        return metric
+    if re.search(r"\bareas?\b", nearby):
+        return "area_count"
+    if re.search(r"\b(?:affected\s+)?junctions?\b", nearby):
+        return "junction_count"
     if (re.search(r"\b(?:remaining|left)\s+(?:travel\s+)?"
                   r"(?:eta|arrival(?:\s+time)?|time)\s*(?:(?:is|of|:)\s*)?$",
                   before[-40:])
@@ -922,13 +1646,7 @@ def _numeric_metric(text, number_start, number_end):
             or re.match(r"\s*min(?:ute)?s?\s+(?:left|remain(?:s|ing)?|to\s+go)\b", after)):
         return "remaining_eta"
     if re.search(r"\b(?:speed|km/h)\b", nearby):
-        if re.search(r"\b(?:observed|current|tomtom)\b", nearby):
-            return "observed_speed"
-        if re.search(r"\b(?:forecast|predicted|dcrnn)\b", nearby):
-            return "forecast_speed"
-        if re.search(r"\bfree[- ]flow\b", nearby):
-            return "free_flow_speed"
-        return "speed"
+        return nearby_speed_metric()
     if re.search(r"\bprogress\b", nearby):
         return "progress"
     # A forecast/horizon mention wins over the bare "N minutes" reading below: "forecasts cover
@@ -940,8 +1658,46 @@ def _numeric_metric(text, number_start, number_end):
     # ("forecasts cover/span") so a genuine ETA that merely sits near the word "forecast" is not
     # swept up.
     if (re.search(r"\bhorizons?\b", nearby)
-            or _HORIZON_COVER_RE.search(before[-80:] + " " + after[:24])):
+            or _HORIZON_COVER_RE.search(before[-80:] + " " + after[:24])
+            or (number_text.startswith("+")
+                and re.match(r"\s*(?:min|minute)s?\b", after))
+            or (re.search(r"\b(?:forecast|predicted|dcrnn)\b", before[-64:])
+                and re.match(r"\s*(?:min|minute)s?\b", after))):
         return "horizon"
+    sentence_start = max(
+        text.rfind(mark, 0, number_start) for mark in (".", "!", "?", ";", "\n")) + 1
+    sentence_ends = [position for mark in (".", "!", "?", ";", "\n")
+                     for position in (text.find(mark, number_end),) if position >= 0]
+    sentence_end = min(sentence_ends) if sentence_ends else len(text)
+    left = text[max(sentence_start, number_start - 96):number_start]
+    right = text[number_end:min(sentence_end, number_end + 64)]
+    eta_labels = (
+        ("baseline_eta", 0,
+         r"\b(?:baseline|original|scheduled)\s+(?:eta|arrival(?:\s+time)?|travel\s+time)\b"
+         r"|\b(?:baseline|original|scheduled)\b"),
+        ("achieved_duration", 1,
+         r"\b(?:achieved|actual|elapsed)\s+(?:(?:journey|trip)\s+)?"
+         r"(?:total\s+)?(?:duration|travel\s+time)\b"
+         r"|\b(?:achieved|actual|elapsed)\b"),
+        ("total_eta", 2,
+         r"\btotal\s+(?:eta|arrival(?:\s+time)?|travel\s+time)\b"),
+        ("remaining_eta", 3,
+         r"\b(?:remaining|left)\s+(?:travel\s+)?"
+         r"(?:eta|arrival(?:\s+time)?|time)\b|\b(?:remaining|left)\b"),
+        ("eta", 4, r"\b(?:current\s+)?(?:eta|arrival(?:\s+time)?|travel\s+time)\b"),
+    )
+    eta_candidates = []
+    for metric, priority, pattern in eta_labels:
+        eta_candidates.extend(
+            (len(left) - match.end(), priority, metric)
+            for match in re.finditer(pattern, left, re.IGNORECASE))
+        eta_candidates.extend(
+            (match.start(), priority, metric)
+            for match in re.finditer(pattern, right, re.IGNORECASE))
+    if eta_candidates:
+        distance, _, metric = min(eta_candidates)
+        if distance <= 40:
+            return metric
     if (re.search(r"\b(?:eta|arrival|arrive|travel\s+time)\b", before[-22:])
             or re.match(r"\s*min(?:ute)?s?\b", after)):
         return "eta"
@@ -985,8 +1741,6 @@ def _route_evidence_used(text, results):
     instead talks only about monitored journeys is not -- it may be perfectly accurate and still
     dodge the question that was asked.
     """
-    if _HEDGE_RE.search(text or ""):
-        return True
     route_numbers = set()
     route_names = set()
     for result in results:
@@ -1032,11 +1786,20 @@ _JOURNEY_REFERENCE_RE = re.compile(
     re.IGNORECASE)
 
 
-def _journey_scoped_question(question):
-    return bool(question and not route_arguments(question)
-                and (detect_intent(question) == "journey"
-                     or _JOURNEY_REFERENCE_RE.search(question)
-                     or _route_specific_incident_question(question)))
+def _journey_scoped_question(question, context=None):
+    if not question or route_arguments(question) or location_argument(question):
+        return False
+    explicit = bool(_JOURNEY_REFERENCE_RE.search(question)
+                    or JOURNEY_ID_RE.search(question)
+                    or _route_specific_incident_question(question))
+    if explicit:
+        return True
+    if (context and context.get("last_intent") not in (None, "journey")
+            and _has_context_reference(question, context)):
+        return False
+    if context and _selected_journey_id(context) and _has_context_reference(question, context):
+        return True
+    return detect_intent(question) == "journey"
 
 
 def _journey_records(results):
@@ -1078,11 +1841,57 @@ def _journey_route_pair(text):
                  (match.group("origin"), match.group("destination")))
 
 
-def _metric_facts_support(value, metric, facts, question, selected_journey_id):
+def _entity_labels_in_text(text, facts):
+    normalized = _normalised_phrase(text)
+    if not normalized:
+        return set()
+    labels = set()
+    for fact in facts:
+        for label in (fact.entity,) + fact.entity_aliases:
+            phrase = _normalised_phrase(label)
+            if phrase and re.search(r"(?:^|\s)%s(?:\s|$)" % re.escape(phrase), normalized):
+                labels.add(phrase)
+    return labels
+
+
+def _fact_matches_labels(fact, labels):
+    if not labels:
+        return True
+    fact_labels = {_normalised_phrase(fact.entity)} if fact.entity else set()
+    fact_labels.update(_normalised_phrase(item) for item in fact.entity_aliases)
+    return bool(fact_labels & labels)
+
+
+def _claim_sentence(text, start, end):
+    left = max(text.rfind(mark, 0, start) for mark in (".", "!", "?", "\n")) + 1
+    right_candidates = []
+    for mark in (".", "!", "?", "\n"):
+        position = text.find(mark, end)
+        if position >= 0:
+            right_candidates.append(position)
+    right = min(right_candidates) if right_candidates else len(text)
+    return text[left:right]
+
+
+def _sentence_horizon(sentence):
+    for match in _NUMBER_RE.finditer(sentence or ""):
+        if _numeric_metric(sentence, match.start(), match.end()) == "horizon":
+            try:
+                return float(match.group(0).rstrip("%"))
+            except ValueError:
+                return None
+    return None
+
+
+def _metric_facts_support(value, metric, facts, question, selected_journey_id,
+                          claim_text="", context=None):
     candidates = [fact for fact in facts if fact.metric == metric and fact.fresh]
     if route_arguments(question):
-        candidates = [fact for fact in candidates if fact.source in _ROUTE_ESTIMATE_TOOLS]
-    elif _journey_scoped_question(question):
+        requested = tuple(_normalised_phrase(item) for item in route_arguments(question))
+        route_key = ">".join(requested)
+        candidates = [fact for fact in candidates
+                      if fact.source in _ROUTE_ESTIMATE_TOOLS and fact.route_key == route_key]
+    elif _journey_scoped_question(question, context):
         if metric == "journey_count":
             candidates = [fact for fact in candidates if fact.source == "get_journeys"]
             return any(_numbers_match(value, fact.value) for fact in candidates)
@@ -1097,48 +1906,295 @@ def _metric_facts_support(value, metric, facts, question, selected_journey_id):
             requested_id = next(iter(ids)) if len(ids) == 1 else None
         candidates = [fact for fact in candidates
                       if requested_id and fact.journey_id == requested_id]
+    requested_labels = _entity_labels_in_text(question, facts)
+    if not requested_labels and context and _has_context_reference(question, context):
+        requested_labels = _entity_labels_in_text(
+            " ".join(str(item) for item in context.get("places") or []), facts)
+    if not requested_labels:
+        requested_labels = _entity_labels_in_text(claim_text, facts)
+    claim_labels = _entity_labels_in_text(claim_text, facts)
+    entity_scoped_metrics = {
+        "delay", "eta", "remaining_eta", "saving", "distance", "speed",
+        "observed_speed", "forecast_speed", "free_flow_speed", "progress",
+        "total_eta", "baseline_eta", "achieved_duration",
+        "location_incident_count", "location_severe_incident_count",
+        "location_moderate_incident_count", "area_incident_count",
+        "area_severe_incident_count", "area_moderate_incident_count",
+        "junction_incident_count", "junction_severe_incident_count",
+        "junction_moderate_incident_count",
+    }
+    if requested_labels:
+        candidates = [fact for fact in candidates
+                      if _fact_matches_labels(fact, requested_labels)
+                      or (fact.entity is None and metric not in entity_scoped_metrics)]
+    if claim_labels and metric in entity_scoped_metrics:
+        candidates = [fact for fact in candidates if _fact_matches_labels(fact, claim_labels)]
+    elif metric in entity_scoped_metrics:
+        distinct_entities = {fact.entity for fact in candidates if fact.entity}
+        if len(distinct_entities) > 1:
+            candidates = []
+
+    requested_horizon = _sentence_horizon(claim_text)
+    if requested_horizon is None:
+        requested_horizon = _sentence_horizon(question or "")
+    if requested_horizon is not None and metric == "forecast_speed":
+        candidates = [fact for fact in candidates
+                      if fact.horizon_min is not None
+                      and _numbers_match(requested_horizon, fact.horizon_min)]
     return any(_numbers_match(value, fact.value) for fact in candidates)
 
 
-def _answer_uses_question_scope(text, question, results):
-    """Reject an answer grounded in the wrong domain even when its facts are individually true."""
-    if not question or _HEDGE_RE.search(text or ""):
+def _untyped_facts_support(value, facts, question, selected_journey_id, claim_text, context):
+    candidates = [fact for fact in facts
+                  if fact.metric == "untyped" and fact.fresh
+                  and _numbers_match(value, fact.value)]
+    if route_arguments(question):
+        route_key = ">".join(_normalised_phrase(item) for item in route_arguments(question))
+        candidates = [fact for fact in candidates if fact.route_key == route_key]
+    elif _journey_scoped_question(question, context):
+        requested_id = selected_journey_id
+        match = JOURNEY_ID_RE.search(question or "")
+        if match:
+            requested_id = match.group(1)
+        candidates = [fact for fact in candidates
+                      if requested_id and fact.journey_id == requested_id]
+    requested_labels = _entity_labels_in_text(question, facts)
+    if not requested_labels and context and _has_context_reference(question, context):
+        requested_labels = _entity_labels_in_text(
+            " ".join(str(item) for item in context.get("places") or []), facts)
+    if not requested_labels:
+        requested_labels = _entity_labels_in_text(claim_text, facts)
+    if requested_labels:
+        candidates = [fact for fact in candidates
+                      if _fact_matches_labels(fact, requested_labels)]
+    elif len({fact.entity for fact in candidates if fact.entity}) > 1:
+        candidates = []
+    return bool(candidates)
+
+
+def _content_tokens(text):
+    tokens = set()
+    for token in re.findall(r"[a-z0-9]+", str(text or "").casefold()):
+        if token in _GROUNDING_STOP_WORDS or len(token) < 3:
+            continue
+        if token.endswith("ies") and len(token) > 4:
+            token = token[:-3] + "y"
+        elif token.endswith("ing") and len(token) > 5:
+            token = token[:-3]
+        elif token.endswith("es") and len(token) > 4:
+            token = token[:-2]
+        elif token.endswith("s") and len(token) > 3:
+            token = token[:-1]
+        tokens.add(token)
+    return tokens
+
+
+def _question_relevance_matches(text, question, results, facts, context=None):
+    question_tokens = _content_tokens(question)
+    answer_tokens = _content_tokens(text)
+    answer_entities = _entity_labels_in_text(text, facts)
+    if detect_intent(question) == "incidents":
+        names = {str(result.get("tool") or "") for result in results or []}
+        if (_route_specific_incident_question(question)
+                and names & _JOURNEY_EVIDENCE_TOOLS
+                and _ROUTE_INCIDENT_CLAIM_RE.search(text or "")):
+            return True
+        local_scope = bool(re.search(
+            r"\b(?:near|around|within|area|junction|road|street)\b",
+            question or "", re.IGNORECASE))
+        question_entities = _entity_labels_in_text(question, facts)
+        answer_entities = _entity_labels_in_text(text, facts)
+        if (local_scope and "get_location_traffic" in names
+                and question_entities & answer_entities
+                and _CITY_INCIDENT_CLAIM_RE.search(text or "")):
+            return True
+        if (not _route_specific_incident_question(question)
+                and "get_incidents" in names
+                and _CITY_INCIDENT_CLAIM_RE.search(text or "")):
+            return True
+    if _journey_scoped_question(question, context):
+        selected_id = _selected_journey_id(context)
+        selected_facts = [fact for fact in facts
+                          if fact.source in _JOURNEY_EVIDENCE_TOOLS
+                          and (not selected_id or fact.journey_id == selected_id)]
+        journey_language = bool(re.search(
+            r"\b(?:journey|trip|route|eta|arrival|arrive|progress|delay|remaining|"
+            r"active|completed|arrived|status)\b", text or "", re.IGNORECASE))
+        if selected_facts and journey_language:
+            selected_labels = {
+                _normalised_phrase(label)
+                for fact in selected_facts
+                for label in ((fact.entity,) + fact.entity_aliases)
+                if label
+            }
+            if (not selected_labels or selected_labels & answer_entities
+                    or JOURNEY_ID_RE.search(text or "")):
+                return True
+    if location_argument(question):
+        requested = _normalised_phrase(location_argument(question))
+        question_entities = _entity_labels_in_text(question, facts)
+        if requested:
+            question_entities.add(requested)
+        if not (question_entities & answer_entities):
+            return False
+        return bool(question_tokens & answer_tokens) or bool(question_entities & answer_entities)
+
+    if question_tokens & answer_tokens:
         return True
+
+    for result in results or []:
+        source = str(result.get("tool") or "")
+        result_text = " ".join(
+            [str(result.get("headline") or "")]
+            + [str(item) for item in (result.get("details") or [])]
+            + [source.replace("_", " ")])
+        if not (question_tokens & _content_tokens(result_text)):
+            continue
+        source_entities = {
+            _normalised_phrase(label)
+            for fact in facts if fact.source == source
+            for label in ((fact.entity,) + fact.entity_aliases)
+            if label
+        }
+        if source_entities & answer_entities:
+            return True
+
+    if _has_context_reference(question, context):
+        context_places = _entity_labels_in_text(
+            " ".join(str(item) for item in (context or {}).get("places") or []), facts)
+        if context_places & answer_entities:
+            return True
+    return False
+
+
+def _answer_uses_question_scope(text, question, results, facts=None, context=None):
+    """Reject an answer that does not address the latest request, even if its facts are true."""
+    if not question:
+        return True
+    if facts is None:
+        facts = _result_evidence(results or [])[-1]
     names = {str(result.get("tool") or "") for result in results}
+    if (not names.intersection(_SOURCE_TOOLS)
+            and not route_arguments(question) and not location_argument(question)
+            and _intent_for_turn(question, context) is None):
+        return True
+    if (not names.intersection(_SOURCE_TOOLS) and "?" in str(text or "")
+            and not _contains_specific_live_claim(text)):
+        return True
     monitored_journey_claim = bool(re.search(
         r"\b(?:my|your|monitored|current)\s+(?:monitored\s+)?(?:journey|trip)\b",
         text or "", re.IGNORECASE))
-    if monitored_journey_claim and not _journey_scoped_question(question):
+    if monitored_journey_claim and not _journey_scoped_question(question, context):
         return False
+
     if route_arguments(question):
-        return ("plan_route" in names and _route_evidence_used(text, results))
-    if location_argument(question):
-        return ("get_location_traffic" in names
-                and bool(re.search(r"\b(?:traffic|congestion|speed|conditions?|heavy|"
-                                   r"moderate|free[- ]flow|jam)\b", text or "", re.IGNORECASE)))
-    intent = detect_intent(question)
+        scope_ok = "plan_route" in names and _route_evidence_used(text, results)
+        return scope_ok and _question_relevance_matches(text, question, results, facts, context)
+    place = location_argument(question)
+    if place:
+        location_facts = [fact for fact in facts
+                          if fact.source == "get_location_traffic" and fact.fresh]
+        aliases = { _normalised_phrase(label) for fact in location_facts
+                    for label in ((fact.entity,) + fact.entity_aliases) if label }
+        claim_place = location_argument(text)
+        answer_entities = _entity_labels_in_text(text, location_facts)
+        question_entities = _entity_labels_in_text(question, location_facts)
+        if (answer_entities and question_entities
+                and not (answer_entities & question_entities)):
+            return False
+        if claim_place and aliases:
+            claim_place_normalized = _normalised_phrase(claim_place)
+            if not any(re.search(r"(?:^|\s)%s(?:\s|$)" % re.escape(alias),
+                                 claim_place_normalized) for alias in aliases):
+                return False
+        mentions_location = any(
+            re.search(r"(?:^|\s)%s(?:\s|$)" % re.escape(alias),
+                      _normalised_phrase(text))
+            for alias in aliases | {_normalised_phrase(place)})
+        requested = _normalised_phrase(place)
+        requested_words = _content_tokens(place)
+        evidence_matches_request = any(
+            requested == alias
+            or bool(requested_words and requested_words.issubset(_content_tokens(alias)))
+            for alias in aliases)
+        scope_ok = ("get_location_traffic" in names
+                    and bool(re.search(r"\b(?:traffic|congestion|speed|conditions?|heavy|"
+                                       r"moderate|free[- ]flow|jam|incidents?|accidents?|"
+                                       r"closures?|hazards?)\b",
+                                       text or "", re.IGNORECASE)))
+        if aliases:
+            return scope_ok and evidence_matches_request and (
+                mentions_location or bool(_content_tokens(text) & _content_tokens(question)))
+        return scope_ok and bool(requested and requested in _normalised_phrase(text))
+
+    pure_limitation = bool(_HEDGE_RE.search(text or "")
+                          and not _contains_specific_live_claim(text))
+    if pure_limitation:
+        limitation_sources = {
+            "system": {"get_system_status"},
+            "journey": _JOURNEY_EVIDENCE_TOOLS,
+            "incidents": ({"get_journey", "get_journeys", "get_incidents"}
+                          if _route_specific_incident_question(question)
+                          else {"get_incidents"}),
+            "congestion": {"get_congestion_summary", "get_location_traffic",
+                           "get_traffic_forecast", "get_areas_to_avoid"},
+            "alternatives": {"get_route_recommendations"},
+        }.get(_intent_for_turn(question, context), set())
+        if any(result.get("tool") in limitation_sources
+               and (not result.get("ok", True)
+                    or result.get("availability") in ("missing", "stale", "unavailable"))
+               for result in results or []):
+            return True
+        return _question_relevance_matches(text, question, results, facts, context)
+    detected_intent = detect_intent(question)
+    if _route_specific_incident_question(question) and detected_intent == "incidents":
+        intent = "incidents"
+    elif _journey_scoped_question(question, context):
+        intent = "journey"
+    else:
+        intent = _intent_for_turn(question, context)
     if intent == "system":
-        return "get_system_status" in names and bool(_SYSTEM_STATUS_CLAIM_RE.search(text or ""))
+        scope_ok = ("get_system_status" in names
+                    and bool(_SYSTEM_STATUS_CLAIM_RE.search(text or "")))
+        return scope_ok and _question_relevance_matches(
+            text, question, results, facts, context)
     if intent == "journey":
         journey_answer = bool(re.search(
             r"\b(?:journey|trip|eta|arrival|arrive|progress|delay|remaining|left|"
             r"minutes?|mins?)\b", text or "", re.IGNORECASE))
-        return bool(names & _JOURNEY_EVIDENCE_TOOLS) and journey_answer
+        scope_ok = bool(names & _JOURNEY_EVIDENCE_TOOLS) and journey_answer
+        return scope_ok and _question_relevance_matches(
+            text, question, results, facts, context)
     if intent == "incidents":
         if _route_specific_incident_question(question):
-            return bool(names & _JOURNEY_EVIDENCE_TOOLS) and bool(
+            scope_ok = bool(names & _JOURNEY_EVIDENCE_TOOLS) and bool(
                 _ROUTE_INCIDENT_CLAIM_RE.search(text or ""))
-        return "get_incidents" in names and bool(_CITY_INCIDENT_CLAIM_RE.search(text or ""))
+        else:
+            local_scope = bool(re.search(
+                r"\b(?:near|around|within|area|junction|road|street)\b",
+                question or "", re.IGNORECASE))
+            question_entities = _entity_labels_in_text(question, facts)
+            answer_entities = _entity_labels_in_text(text, facts)
+            local_claim = ("get_location_traffic" in names and local_scope
+                           and bool(question_entities & answer_entities)
+                           and bool(_CITY_INCIDENT_CLAIM_RE.search(text or "")))
+            scope_ok = (("get_incidents" in names
+                         and bool(_CITY_INCIDENT_CLAIM_RE.search(text or "")))
+                        or local_claim)
+        return scope_ok and _question_relevance_matches(
+            text, question, results, facts, context)
     if intent == "congestion":
-        return bool(names & {
+        scope_ok = bool(names & {
             "get_congestion_summary", "get_location_traffic", "get_traffic_forecast",
             "get_areas_to_avoid",
         })
-    return True
+        return scope_ok and _question_relevance_matches(
+            text, question, results, facts, context)
+    return _question_relevance_matches(text, question, results, facts, context)
 
 
 def _has_unsupported_claim(text, results, question=None, reason_sink=None,
-                           selected_journey_id=None):
+                           selected_journey_id=None, context=None):
     """True when ``text`` makes a claim the turn's evidence does not support, or ignores the question.
 
     ``question`` is optional so callers that only have the answer (and the tests written before
@@ -1166,23 +2222,33 @@ def _has_unsupported_claim(text, results, question=None, reason_sink=None,
                      reason, sorted({str(fact.metric) for fact in facts}))
         return True
 
+    if selected_journey_id is None:
+        selected_journey_id = _selected_journey_id(context)
     source_results = [result for result in results if result.get("tool") in _SOURCE_TOOLS]
     if not source_results:
-        return (reject("live_claim_without_source")
-                if _contains_specific_live_claim(text) else False)
+        if _contains_specific_live_claim(text):
+            return reject("live_claim_without_source")
+        if (question is not None
+                and not _answer_uses_question_scope(text, question, [], facts=[], context=context)):
+            return reject("answer_does_not_address_question")
+        return False
     available_results = [
         result for result in source_results
         if result.get("ok", True)
         and result.get("availability") not in ("missing", "stale", "unavailable")
     ]
     if not available_results:
-        return (reject("live_claim_without_available_source")
-                if _contains_specific_live_claim(text) else False)
+        if _contains_specific_live_claim(text):
+            return reject("live_claim_without_available_source")
+        if (question is not None and not _answer_uses_question_scope(
+                text, question, source_results, facts=[], context=context)):
+            return reject("answer_does_not_address_question")
+        return False
     (evidence, numbers, typed_numbers, journey_ids, statuses, has_recommendation,
      has_journey_result, facts) = \
         _result_evidence(available_results)
     journey_records = _journey_records(available_results)
-    journey_scoped = _journey_scoped_question(question)
+    journey_scoped = _journey_scoped_question(question, context)
     if journey_scoped:
         target_id = selected_journey_id
         requested = JOURNEY_ID_RE.search(question or "")
@@ -1202,6 +2268,8 @@ def _has_unsupported_claim(text, results, question=None, reason_sink=None,
             result.get("tool") in _JOURNEY_EVIDENCE_TOOLS for result in source_results)
     if (_CITY_INCIDENT_CLAIM_RE.search(text)
             and not _ROUTE_INCIDENT_CLAIM_RE.search(text)
+            and not _local_incident_claim_supported(
+                text, question, facts, context)
             and _unsupported_city_incident_claim(text, available_results)):
         return reject("unsupported_city_incident_claim")
     if (_SYSTEM_STATUS_CLAIM_RE.search(text)
@@ -1223,19 +2291,28 @@ def _has_unsupported_claim(text, results, question=None, reason_sink=None,
             continue
         if not any(_numbers_match(value, supported) for supported in numbers):
             return reject("unsupported_numeric_value")
-        metric = _numeric_metric(text, match.start(), match.end())
+        sentence = _claim_sentence(text, match.start(), match.end())
+        metric = _numeric_metric(text, match.start(), match.end(), question, facts, context)
         if metric and not _metric_facts_support(
-                value, metric, facts, question, selected_journey_id):
+                value, metric, facts, question, selected_journey_id, sentence, context):
             return reject("numeric_value_mismatched_metric_%s" % metric)
+        if (not metric and not _untyped_facts_support(
+                value, facts, question, selected_journey_id, sentence, context)):
+            return reject("numeric_value_mismatched_entity")
     for word, value in _NUMBER_WORDS.items():
         match = re.search(r"\b%s\b" % word, text, re.IGNORECASE)
         if match:
             if not any(_numbers_match(value, supported) for supported in numbers):
                 return reject("unsupported_number_word")
-            metric = _numeric_metric(text, match.start(), match.end())
+            metric = _numeric_metric(text, match.start(), match.end(), question, facts, context)
             if metric and not _metric_facts_support(
-                    value, metric, facts, question, selected_journey_id):
+                    value, metric, facts, question, selected_journey_id,
+                    _claim_sentence(text, match.start(), match.end()), context):
                 return reject("number_word_mismatched_metric_%s" % metric)
+            if (not metric and not _untyped_facts_support(
+                    value, facts, question, selected_journey_id,
+                    _claim_sentence(text, match.start(), match.end()), context)):
+                return reject("number_word_mismatched_entity")
     if _ALTERNATIVE_CLAIM_RE.search(text) and not has_recommendation:
         return reject("alternative_claim_without_recommendation")
     for match in _ROUTE_NAME_RE.finditer(text):
@@ -1286,7 +2363,7 @@ def _has_unsupported_claim(text, results, question=None, reason_sink=None,
         return reject("answer_does_not_address_question", facts)
     if question is not None and _is_generic_non_answer(text, source_results, question):
         return reject("answer_does_not_address_question", facts)
-    if not _answer_uses_question_scope(text, question, available_results):
+    if not _answer_uses_question_scope(text, question, available_results, facts, context):
         return reject("answer_does_not_address_question", facts)
     return False
 
@@ -1373,26 +2450,88 @@ def _fastest_route_supported(results):
     return False
 
 
+def _local_incident_claim_supported(text, question, facts, context=None):
+    if (_CITYWIDE_SCOPE_RE.search(text or "")
+            or _CITYWIDE_SCOPE_RE.search(question or "")):
+        return False
+    local_facts = [fact for fact in facts or []
+                   if fact.metric in _LOCAL_INCIDENT_METRICS and fact.fresh]
+    if not local_facts:
+        return False
+    labels = _entity_labels_in_text(text or "", local_facts)
+    if not labels:
+        labels = _entity_labels_in_text(question or "", local_facts)
+    if not labels and context and _has_context_reference(question or "", context):
+        labels = _entity_labels_in_text(
+            " ".join(str(item) for item in context.get("places") or []), local_facts)
+    explicit_scope = bool(
+        re.search(r"\b(?:near|around|within|area|junction|road|street)\b",
+                  "%s %s" % (text or "", question or ""), re.IGNORECASE)
+        or location_argument(question or ""))
+    if not labels:
+        return explicit_scope and any(_NUMBER_RE.search(text or ""))
+    matching = [fact for fact in local_facts if _fact_matches_labels(fact, labels)]
+    if not matching:
+        return explicit_scope and any(_NUMBER_RE.search(text or ""))
+    if _NUMBER_RE.search(text or "") or any(
+            re.search(r"\b%s\b" % word, text or "", re.IGNORECASE)
+            for word in _NUMBER_WORDS):
+        return True
+    negative = bool(re.search(r"\b(?:no|none|zero|not\s+any|without)\b",
+                              text or "", re.IGNORECASE))
+    return any(fact.value == 0 for fact in matching) if negative else any(
+        fact.value > 0 for fact in matching)
+
+
 def _unsupported_city_incident_claim(text, results):
     incident_results = [
-        result for result in results if result.get("tool") == "get_incidents"
+        result for result in results
+        if result.get("tool") in ("get_incidents", "get_areas_to_avoid")
         and result.get("availability") in ("live", "empty")
     ]
     if not incident_results:
         return True
     data = incident_results[-1].get("data") or {}
-    total = data.get("event_count")
+    events = data.get("events") or data.get("incidents") or []
+    total = data.get("event_count", data.get("incident_count"))
     active = data.get("active_count")
+    severe = data.get("severe_incident_count")
+    moderate = data.get("moderate_incident_count")
+    if isinstance(events, list):
+        severities = [
+            str(event.get("severity") or "").casefold()
+            for event in events if isinstance(event, dict)
+        ]
+        if not isinstance(severe, int):
+            severe = sum(1 for value in severities
+                         if value in ("high", "heavy", "severe", "critical"))
+        if not isinstance(moderate, int):
+            moderate = sum(1 for value in severities if value in ("moderate", "medium"))
+        if total is None:
+            total = len(events)
     if not isinstance(total, int) or isinstance(total, bool) or total < 0:
         return True
     if not isinstance(active, int) or isinstance(active, bool) or active < 0:
         active = None
+    if not isinstance(severe, int) or isinstance(severe, bool) or severe < 0:
+        severe = None
+    if not isinstance(moderate, int) or isinstance(moderate, bool) or moderate < 0:
+        moderate = None
     negative = bool(re.search(
         r"\b(?:no|none|zero|not\s+any|without)\b.{0,55}\b"
-        r"(?:incidents?|accidents?|jams?|closures?|hazards?)\b",
+        r"(?:incidents?|accidents?|jams?|closures?|hazards?|"
+        r"congestion\s+event(?:s|\(s\))?)\b",
         text, re.IGNORECASE))
-    count = active if active is not None and re.search(r"\bactive\b", text, re.IGNORECASE) \
-        else total
+    if re.search(r"\b(?:severe|high[- ]severity|critical)\b", text, re.IGNORECASE):
+        count = severe
+    elif re.search(r"\bmoderate\b", text, re.IGNORECASE):
+        count = moderate
+    elif active is not None and re.search(r"\bactive\b", text, re.IGNORECASE):
+        count = active
+    else:
+        count = total
+    if count is None:
+        return True
     positive = not negative
     return bool((negative and count > 0) or (positive and count == 0))
 
@@ -1640,7 +2779,7 @@ def _alternative_route_fallback(results):
         label = item.get("label") or item.get("journey_id") or "your journey"
         gain = (item["alternative"] or {}).get("gain_min")
         if isinstance(gain, (int, float)) and not isinstance(gain, bool):
-            return ("A faster route is recommended for %s, saving about %s minutes."
+            return ("A faster route is recommended for %s and saves about %s minutes."
                     % (label, ("%s" % round(float(gain), 1))))
         return "A faster route is recommended for %s." % label
     active = [item for item in journeys
@@ -1698,6 +2837,10 @@ class AgentReply:
     steps: int = 0
     error: Optional[str] = None
     session_id: Optional[str] = None
+    error_code: Optional[str] = None
+    error_kind: Optional[str] = None
+    request_id: Optional[str] = None
+    request_shape: Optional[Dict[str, Any]] = None
 
     @property
     def ok(self) -> bool:
@@ -1771,9 +2914,11 @@ class InteractionAgent:
         # mentioned earlier. Passing it also keeps a session-less turn resolvable.
         if journey_id:
             context["selected_journey_id"] = str(journey_id)
+        history = _history_for_question(history, text, context)
         context_arg = _provider_context(text, context)
 
         messages: List[Dict[str, Any]] = list(history) + [{"role": "user", "content": text}]
+        base_messages = list(messages)
         tool_specs = self.registry.specs()
         invocations: List[ToolInvocation] = []
         results: List[Dict[str, Any]] = []
@@ -1817,13 +2962,44 @@ class InteractionAgent:
         ground_retries = 0
         grounding_reasons: List[str] = []
         fallback_activated = False
+        retry_tool_requested = False
+        retry_tools_allowed = False
+        retry_prompt_index = None
+        rejected_draft = ""
+        usage_calls: List[Optional[Dict[str, Any]]] = []
+        provider_calls: List[Dict[str, Any]] = []
         while budget < MAX_STEPS:
             step += 1
-            response = self._converse(messages, tool_specs, context_arg)
+            retry_mode = ground_retries > 0
+            has_tool_exchange = any(
+                item.get("role") == "assistant" and item.get("tool_calls")
+                for item in messages)
+            tool_config_available = (not retry_mode or retry_tools_allowed
+                                     or has_tool_exchange)
+            response = self._converse(
+                messages, tool_specs if tool_config_available else [], context_arg)
+            usage = getattr(response, "usage", None)
+            usage_calls.append(dict(usage) if isinstance(usage, dict) else None)
+            call_diagnostics = {
+                "request_shape": getattr(response, "request_shape", None),
+                "usage_available": isinstance(usage, dict),
+            }
             if isinstance(response, AgentReply):                 # provider failed, already shaped
                 final_text, error = response.text, response.error
+                last_response = None
+                call_diagnostics.update({
+                    "error_code": response.error_code,
+                    "error_kind": response.error_kind,
+                    "request_id": response.request_id,
+                })
+                provider_calls.append(call_diagnostics)
                 break
+            provider_calls.append(call_diagnostics)
             last_response = response
+            if retry_mode and response.wants_tools and not retry_tools_allowed:
+                retry_tool_requested = True
+                final_text = NO_ANSWER_REPLY
+                break
             if not response.wants_tools:
                 candidate = (response.text or "").strip() or NO_ANSWER_REPLY
                 if (isinstance(self.provider, BedrockConverseProvider)
@@ -1831,16 +3007,38 @@ class InteractionAgent:
                         and candidate not in (NO_ANSWER_REPLY, STEP_LIMIT_REPLY)
                         and _has_unsupported_claim(candidate, results, question=text,
                                                    selected_journey_id=_selected_journey_id(context),
-                                                   reason_sink=grounding_reasons)):
-                    # Re-wording fetches no new evidence, so it does not consume the budget.
+                                                   reason_sink=grounding_reasons,
+                                                   context=context_arg)):
                     ground_retries += 1
-                    messages.append({"role": "assistant", "content": strip_thinking_tags(candidate)})
-                    messages.append({"role": "user", "content": GROUNDING_RETRY_INSTRUCTION})
+                    retry_evidence = _retry_results_for_question(
+                        text, results, context_arg, invocations)
+                    retry_tools_allowed = not any(
+                        result.get("availability") in ("live", "empty")
+                        and result.get("ok", True) for result in retry_evidence)
+                    messages = list(base_messages)
+                    if messages and messages[-1].get("role") == "user":
+                        messages[-1] = {
+                            "role": "user",
+                            "content": _grounding_retry_prompt(
+                                text, strip_thinking_tags(candidate), grounding_reasons,
+                                retry_evidence, context_arg, retry_tools_allowed),
+                        }
+                    else:
+                        messages.append({
+                            "role": "user",
+                            "content": _grounding_retry_prompt(
+                                text, strip_thinking_tags(candidate), grounding_reasons,
+                                retry_evidence, context_arg, retry_tools_allowed),
+                        })
+                    retry_prompt_index = len(messages) - 1
+                    rejected_draft = strip_thinking_tags(candidate)
                     continue
                 final_text = candidate
                 break
             budget += 1
             response_calls = list(response.tool_calls)
+            if retry_mode:
+                retry_tools_allowed = False
             for call in response_calls:
                 if call.name not in preferred_tools:
                     preferred_tools.append(call.name)
@@ -1865,7 +3063,9 @@ class InteractionAgent:
                 cached = next((previous for previous, invocation in zip(
                     reversed(results), reversed(invocations))
                     if invocation.name == call.name
-                    and invocation.arguments == dict(call.arguments)), None)
+                    and invocation.arguments == dict(call.arguments)
+                    and invocation.ok
+                    and invocation.availability in ("live", "empty")), None)
                 if cached is None:
                     result = self.registry.call(call.name, call.arguments)
                     results.append(result)
@@ -1874,47 +3074,86 @@ class InteractionAgent:
                         ok=bool(result.get("ok", True)),
                         availability=str(result.get("availability") or ""),
                         headline=str(result.get("headline") or "")))
+                    prompt_result = _compact_for_prompt(result)
                 else:
                     result = cached
+                    prompt_result = {
+                        "tool": call.name,
+                        "availability": cached.get("availability"),
+                        "duplicate_result": True,
+                        "headline": "The identical result was already provided earlier this turn.",
+                    }
                 messages.append({"role": "tool", "tool_call_id": call.id or call.name,
-                                 "name": call.name, "result": _compact_for_prompt(result)})
+                                 "name": call.name, "result": prompt_result})
+            if retry_mode and response_calls and retry_prompt_index is not None:
+                refreshed_evidence = _retry_results_for_question(
+                    text, results, context_arg, invocations)
+                messages[retry_prompt_index]["content"] = _grounding_retry_prompt(
+                    text, rejected_draft, grounding_reasons, refreshed_evidence,
+                    context_arg, allow_tool_calls=False)
         if final_text is None:
             final_text = STEP_LIMIT_REPLY
         final_text = strip_thinking_tags(final_text) or NO_ANSWER_REPLY
-        if (error is None and final_text not in (NO_ANSWER_REPLY, STEP_LIMIT_REPLY)
-                and _has_unsupported_claim(final_text, results, question=text,
-                                           selected_journey_id=_selected_journey_id(context),
-                                           reason_sink=grounding_reasons)):
+        fallback_tools = _fallback_tools_for_question(text, preferred_tools, context_arg)
+        fallback_supported = False
+        usable_fallback_evidence = any(
+            result.get("tool") in fallback_tools and result.get("ok", True)
+            and result.get("availability") in ("live", "empty")
+            for result in results)
+        should_fallback = bool(
+            retry_tool_requested
+            or (error is None and final_text not in (NO_ANSWER_REPLY, STEP_LIMIT_REPLY)
+                and _has_unsupported_claim(
+                    final_text, results, question=text,
+                    selected_journey_id=_selected_journey_id(context),
+                    reason_sink=grounding_reasons, context=context_arg))
+            or (error is not None and usable_fallback_evidence))
+        if should_fallback:
             fallback_activated = True
             LOG.info("Using grounded fallback: selected_tools=%s result_tools=%s",
                      preferred_tools,
                      sorted({str(result.get("tool") or "unknown") for result in results}))
-            fallback_tools = _fallback_tools_for_question(text, preferred_tools)
+            fallback_results = results
+            if error is not None:
+                fallback_results = [
+                    result for result in results
+                    if result.get("tool") in fallback_tools and result.get("ok", True)
+                    and result.get("availability") in ("live", "empty")
+                ]
             if route_arguments(text):
-                final_text = _tool_fallback(results, ["plan_route"], question=text)
+                final_text = _tool_fallback(fallback_results, ["plan_route"], question=text,
+                                            context=context_arg)
             elif location_argument(text):
-                final_text = _tool_fallback(results, ["get_location_traffic"], question=text)
+                final_text = _tool_fallback(fallback_results, ["get_location_traffic"], question=text,
+                                            context=context_arg)
             elif _ALTERNATIVE_CLAIM_RE.search(final_text):
-                final_text = (_alternative_route_fallback(results)
-                              or _tool_fallback(results, fallback_tools, question=text)
-                              if results else
+                final_text = (_alternative_route_fallback(fallback_results)
+                              or _tool_fallback(fallback_results, fallback_tools, question=text,
+                                                context=context_arg)
+                              if fallback_results else
                               "I can't confirm alternative routes without current journey data.")
             elif _ROUTE_INCIDENT_CLAIM_RE.search(final_text):
-                final_text = (_route_incident_fallback(results)
-                              or _tool_fallback(results, fallback_tools, question=text)
-                              if results else
+                final_text = (_route_incident_fallback(fallback_results)
+                              or _tool_fallback(fallback_results, fallback_tools, question=text,
+                                                context=context_arg)
+                              if fallback_results else
                               "I can't confirm route incidents without current journey data.")
             else:
-                final_text = (_tool_fallback(results, fallback_tools, question=text)
-                              if results else NO_ANSWER_REPLY)
+                final_text = (_tool_fallback(fallback_results, fallback_tools, question=text,
+                                             context=context_arg)
+                              if fallback_results else NO_ANSWER_REPLY)
+            fallback_supported = _fallback_response_supported(
+                final_text, text, fallback_results, context_arg, fallback_tools)
+            if not fallback_supported:
+                final_text = _QUESTION_LIMITATION_FALLBACK
 
         if use_memory:
             # Whether this reply actually answered the question. A grounded fallback is still a
             # data-backed answer; only the non-answers (no data, step limit, provider failure) are
             # flagged so a later turn is told the previous message was not an answer.
-            grounded = (error is None
-                        and final_text not in (NO_ANSWER_REPLY, STEP_LIMIT_REPLY,
-                                               PROVIDER_ERROR_REPLY))
+            grounded = (
+                final_text not in (NO_ANSWER_REPLY, STEP_LIMIT_REPLY, PROVIDER_ERROR_REPLY)
+                and (error is None or fallback_supported))
             requested_selection = str(journey_id) if journey_id else _selected_journey_id(context)
             self._persist(session, text, final_text, invocations, results,
                           selection=_selection_to_carry(requested_selection, results),
@@ -1926,6 +3165,7 @@ class InteractionAgent:
             chosen_tools=preferred_tools, invocations=invocations,
             steps=step, retries=ground_retries, fallback=fallback_activated,
             grounding_reasons=grounding_reasons, error=error, response=last_response,
+            usage_calls=usage_calls, provider_calls=provider_calls,
             explicit_route=bool(route_arguments(text)),
             duration_ms=int((time.perf_counter() - started) * 1000),
             data_results=results)
@@ -1942,9 +3182,15 @@ class InteractionAgent:
             return self.provider.converse(messages, tool_specs, system=self.system_prompt,
                                           context=context)
         except Exception as exc:                                 # a bad provider must not 500 the turn
-            LOG.warning("interaction agent provider %r failed: %s", self.provider.name, exc)
+            error_kind = getattr(exc, "failure_kind", "provider_error")
+            error_code = getattr(exc, "error_code", None)
+            LOG.warning("interaction agent provider %r failed: kind=%s code=%s",
+                        self.provider.name, error_kind, error_code)
             return AgentReply(text=PROVIDER_ERROR_REPLY, provider=self.provider.name,
-                              error=str(exc))
+                              error=str(exc) or "provider request failed",
+                              error_code=error_code, error_kind=error_kind,
+                              request_id=getattr(exc, "request_id", None),
+                              request_shape=getattr(exc, "request_shape", None))
 
     def _persist(self, session, question, answer_text, invocations, results,
                  selection=None, grounded=True):
@@ -2047,9 +3293,31 @@ def _places_from(data) -> List[str]:
     return places
 
 
+def _aggregate_usage(usage_calls):
+    totals = {}
+    for usage in usage_calls or []:
+        if not isinstance(usage, dict):
+            continue
+        for key, value in usage.items():
+            if (key != "totalTokens" and isinstance(value, (int, float))
+                    and not isinstance(value, bool)):
+                totals[key] = totals.get(key, 0) + value
+        total = usage.get("totalTokens")
+        if isinstance(total, (int, float)) and not isinstance(total, bool):
+            totals["totalTokens"] = totals.get("totalTokens", 0) + total
+        else:
+            input_tokens = usage.get("inputTokens")
+            output_tokens = usage.get("outputTokens")
+            if all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                   for value in (input_tokens, output_tokens)):
+                totals["totalTokens"] = totals.get("totalTokens", 0) \
+                    + input_tokens + output_tokens
+    return totals
+
+
 def _log_turn(session, provider, selected_journey, chosen_tools, invocations,
               steps, retries, fallback, grounding_reasons, error, response, duration_ms,
-              explicit_route=False, data_results=None):
+              explicit_route=False, data_results=None, usage_calls=None, provider_calls=None):
     """Emit one structured, greppable diagnostic line for a turn.
 
     It records only what helps diagnose a turn -- which tools ran and whether they succeeded, data
@@ -2092,6 +3360,9 @@ def _log_turn(session, provider, selected_journey, chosen_tools, invocations,
         "provider_error": bool(error),
         "stop_reason": getattr(response, "stop_reason", None),
         "usage": getattr(response, "usage", None),
+        "usage_calls": usage_calls or [],
+        "aggregate_usage": _aggregate_usage(usage_calls),
+        "provider_calls": provider_calls or [],
         "duration_ms": duration_ms,
     }
     try:

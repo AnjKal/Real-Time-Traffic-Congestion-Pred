@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from webapp.journey_memory import JourneyMemory, parse_iso, utc_now
+from webapp.interaction_agent.severity import normalize_incident_severity
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_LIVE_DIR = os.path.join(PROJECT_ROOT, "data", "live")
@@ -349,9 +350,16 @@ def _incident_data(event):
     return {
         "event_id": event.get("event_id"), "event_type": event.get("event_type"),
         "status": event.get("status"), "severity": event.get("severity"),
+        "severity_class": normalize_incident_severity(event.get("severity")),
         "area": event.get("area"), "anchor_junction_id": event.get("anchor_junction_id"),
         "anchor_name": event.get("anchor_name"),
         "affected_junction_count": event.get("affected_junction_count"),
+        "affected_junctions": [
+            {"junction_id": item.get("junction_id"), "name": item.get("name"),
+             "area": item.get("area")}
+            for item in (event.get("affected_junctions") or [])[:10]
+            if isinstance(item, dict) and item.get("name")
+        ],
         "avg_current_speed_kmh": event.get("avg_current_speed_kmh"),
         "avg_free_flow_speed_kmh": event.get("avg_free_flow_speed_kmh"),
         "avg_predicted_speed_kmh": event.get("avg_predicted_speed_kmh"),

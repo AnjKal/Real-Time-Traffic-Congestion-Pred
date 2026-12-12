@@ -9,7 +9,8 @@ from webapp.interaction_agent import (ConversationMemory, InteractionAgent, Inte
                                       build_default_registry)
 from webapp.interaction_agent.agent import (GroundingFact, _alternative_check_failed,
                                             _alternative_route_fallback, _has_unsupported_claim,
-                                            _numbers_match, _result_evidence, _tool_fallback,
+                                            _metric_facts_support, _numbers_match,
+                                            _result_evidence, _tool_fallback,
                                             strip_thinking_tags)
 from webapp.interaction_agent.tools import (get_incidents, get_journey, get_journeys,
                                             get_route_recommendations)
@@ -701,6 +702,153 @@ class TestGroundingToleranceAndRelevance(GroundingTestCase):
         self.assertTrue(_has_unsupported_claim(
             "Your monitored journey is Kengeri to RV College with about 26 minutes remaining.",
             [journey], question="What is my monitored journey ETA?",
+            selected_journey_id=JOURNEY_ID))
+
+
+class TestScopedIncidentForecastAndEtaGrounding(GroundingTestCase):
+    def test_avoidance_contract_keeps_high_incident_severity_separate_from_heavy_area_band(self):
+        now = iso(utc_now())
+        event = {
+            "event_id": "evt-high-avoidance", "event_type": "observed_slowdown",
+            "status": "active", "severity": "high", "area": "Koramangala",
+            "anchor_junction_id": "K-1", "anchor_name": "Koramangala Junction",
+            "affected_junction_ids": ["K-1"], "affected_junction_count": 1,
+            "avg_current_speed_kmh": 8.0, "avg_free_flow_speed_kmh": 40.0,
+            "avg_predicted_speed_kmh": 7.0, "forecast_horizon_min": 15,
+            "first_seen": now, "last_seen": now, "updated_at": now,
+        }
+        self.write("features.json", {
+            "made_at": now,
+            "areas": [{"area": "Koramangala", "overall_congestion_level": "heavy",
+                       "avg_current_speed_kmh": 8.0, "avg_delay_min_per_km": 3.0}],
+        })
+        self.write_incidents([event])
+        result = self.agent().registry.call("get_areas_to_avoid", {})
+        self.assertEqual(result["data"]["heavy_areas"][0]["overall_congestion_level"], "heavy")
+        self.assertEqual(result["data"]["incidents"][0]["severity_class"], "high")
+
+        supported = _has_unsupported_claim(
+            "Avoid Koramangala: the area is heavy and has one high-severity incident.",
+            [result], question="Which areas should I avoid because of traffic?")
+        self.assertFalse(supported)
+        self.assertTrue(_has_unsupported_claim(
+            "Avoid Koramangala: the area is heavy and has two high-severity incidents.",
+            [result], question="Which areas should I avoid because of traffic?"))
+
+    def test_producer_high_severity_value_supports_citywide_but_not_local_count(self):
+        events = [
+            dict(event_id="evt-high-1", status="active", severity="high",
+                 severity_class="high", area="Koramangala",
+                 anchor_junction_id="K-1", anchor_name="Koramangala Junction"),
+            dict(event_id="evt-high-2", status="active", severity="high",
+                 severity_class="high", area="Outer Ring Road",
+                 anchor_junction_id="O-1", anchor_name="Outer Ring Road Junction"),
+        ]
+        city_result = {
+            "tool": "get_incidents", "ok": True, "availability": "live",
+            "headline": "2 active traffic incidents are open citywide.",
+            "details": [], "data": {"scope": "citywide", "event_count": 2,
+                                    "active_count": 2, "severe_incident_count": 2,
+                                    "events": events},
+        }
+        self.assertFalse(_has_unsupported_claim(
+            "There are 2 high-severity incidents citywide.",
+            [city_result], question="How many high-severity incidents are open citywide?"))
+        self.assertTrue(_has_unsupported_claim(
+            "There are 2 high-severity incidents near Koramangala Junction.",
+            [city_result], question="How many high-severity incidents are near Koramangala?"))
+
+    def test_location_traffic_supports_named_area_and_junction_incident_counts(self):
+        event = dict(event_id="evt-k-1", status="active", severity="high",
+                     severity_class="high", area="Koramangala",
+                     anchor_junction_id="K-1", anchor_name="Koramangala Junction")
+        location_result = {
+            "tool": "get_location_traffic", "ok": True, "availability": "live",
+            "headline": "Traffic near Koramangala is heavy.",
+            "details": ["1 high-severity incident is open near Koramangala Junction."],
+            "data": {"place": {"name": "Koramangala", "area": "Koramangala"},
+                     "incident_count": 1, "incidents": [event]},
+        }
+
+        supported = _has_unsupported_claim(
+            "One high-severity incident is open near Koramangala Junction.",
+            [location_result], question="Are there incidents near Koramangala?")
+        self.assertFalse(supported)
+        self.assertTrue(_has_unsupported_claim(
+            "Two high-severity incidents are open near Koramangala Junction.",
+            [location_result], question="Are there incidents near Koramangala?"))
+        self.assertFalse(_has_unsupported_claim(
+            "One incident is open in the Koramangala area.",
+            [location_result], question="How many incidents are near Koramangala?"))
+
+    def test_forecast_speed_is_bound_to_entity_and_horizon(self):
+        location_result = {
+            "tool": "get_location_traffic", "ok": True, "availability": "live",
+            "headline": "Traffic near Jayanagar is being forecast.",
+            "details": [],
+            "data": {
+                "place": {"name": "Jayanagar", "area": "Jayanagar"},
+                "forecast": {
+                    "horizons": [
+                        {"horizon_min": 15, "junction_id": "J-15",
+                         "name": "Jayanagar Junction", "predicted_kmh": 30},
+                        {"horizon_min": 10, "junction_id": "J-10",
+                         "name": "Second Jayanagar Junction", "predicted_kmh": 40},
+                    ],
+                },
+            },
+        }
+        self.assertFalse(_has_unsupported_claim(
+            "The forecast speed near Jayanagar is 30 km/h at +15 minutes.",
+            [location_result], question="What is the 15-minute forecast speed around Jayanagar?"))
+        self.assertTrue(_has_unsupported_claim(
+            "The forecast speed near Jayanagar is 30 km/h at +10 minutes.",
+            [location_result], question="What is the 15-minute forecast speed around Jayanagar?"))
+        self.assertTrue(_has_unsupported_claim(
+            "The forecast speed near Whitefield is 30 km/h at +15 minutes.",
+            [location_result], question="What is the 15-minute forecast speed around Jayanagar?"))
+
+    def test_numeric_speed_cannot_be_borrowed_from_a_different_named_entity(self):
+        facts = [
+            GroundingFact(metric="forecast_speed", value=31, unit="km/h",
+                          scope="area", source="get_congestion_summary", fresh=True,
+                          entity="Koramangala", entity_aliases=("Koramangala",),
+                          horizon_min=15),
+            GroundingFact(metric="forecast_speed", value=31, unit="km/h",
+                          scope="area", source="get_congestion_summary", fresh=True,
+                          entity="Whitefield", entity_aliases=("Whitefield",),
+                          horizon_min=15),
+        ]
+        self.assertTrue(_metric_facts_support(
+            31, "forecast_speed", facts,
+            "What is the forecast speed near Koramangala?", None,
+            "The forecast speed near Koramangala is 31 km/h at +15 minutes."))
+        self.assertFalse(_metric_facts_support(
+            31, "forecast_speed", facts,
+            "What is the forecast speed near Koramangala?", None,
+            "The forecast speed near Whitefield is 31 km/h at +15 minutes."))
+
+    def test_eta_metrics_keep_current_total_baseline_and_achieved_values_distinct(self):
+        result = {
+            "tool": "get_journey", "ok": True, "availability": "live",
+            "data": {"journey": {
+                "journey_id": JOURNEY_ID, "journey_state": "completed",
+                "eta_min": 30, "total_eta_min": 34, "baseline_eta_min": 25,
+                "remaining_eta_min": 10, "achieved_total_min": 33,
+            }},
+        }
+        question = ("What were my journey's current ETA, total ETA, baseline ETA, remaining ETA "
+                    "and achieved duration?")
+        self.assertFalse(_has_unsupported_claim(
+            "The current ETA was 30 minutes; total ETA 34 minutes; baseline ETA 25 minutes; "
+            "remaining ETA 10 minutes; achieved duration 33 minutes.",
+            [result], question=question, selected_journey_id=JOURNEY_ID))
+        self.assertTrue(_has_unsupported_claim(
+            "The current ETA was 25 minutes.", [result],
+            question="What is my current journey ETA?", selected_journey_id=JOURNEY_ID))
+        self.assertTrue(_has_unsupported_claim(
+            "The achieved journey duration was 30 minutes.", [result],
+            question="What was my achieved journey duration?",
             selected_journey_id=JOURNEY_ID))
 
 

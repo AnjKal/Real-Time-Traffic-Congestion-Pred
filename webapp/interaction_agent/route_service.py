@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from webapp import routing
 from webapp.interaction_agent import geo
+from webapp.interaction_agent.severity import normalize_incident_severity
 
 EARTH_RADIUS_M = 6371000.0
 DEFAULT_K_PATHS = 3
@@ -544,8 +545,15 @@ class RouteService:
         return {
             "event_id": event.get("event_id"), "status": event.get("status"),
             "severity": event.get("severity"), "event_type": event.get("event_type"),
+            "severity_class": normalize_incident_severity(event.get("severity")),
             "area": event.get("area"), "anchor_name": event.get("anchor_name"),
             "affected_junction_count": event.get("affected_junction_count"),
+            "affected_junctions": [
+                {"junction_id": item.get("junction_id"), "name": item.get("name"),
+                 "area": item.get("area")}
+                for item in (event.get("affected_junctions") or [])[:10]
+                if isinstance(item, dict) and item.get("name")
+            ],
             "avg_current_speed_kmh": event.get("avg_current_speed_kmh"),
             "avg_free_flow_speed_kmh": event.get("avg_free_flow_speed_kmh"),
             "avg_predicted_speed_kmh": event.get("avg_predicted_speed_kmh"),
@@ -872,12 +880,25 @@ class RouteService:
                         "sensor_coverage_pct": area.get("sensor_coverage_pct")})
         heavy_areas.sort(key=lambda item: (item.get("avg_delay_min_per_km") or 0.0), reverse=True)
         incidents = []
+        incident_count = severe_incident_count = moderate_incident_count = None
         if isinstance(snapshot, dict):
-            for event in snapshot.get("active_events") or []:
-                if isinstance(event, dict) and event.get("severity") in ("heavy", "moderate"):
+            active_events = [event for event in snapshot.get("active_events") or []
+                             if isinstance(event, dict)]
+            incident_count = len(active_events)
+            for event in active_events:
+                if normalize_incident_severity(event.get("severity")) in ("high", "moderate"):
                     incidents.append(self._incident_view(event))
-        incidents.sort(key=lambda item: 0 if item.get("severity") == "heavy" else 1)
-        data = {"heavy_areas": heavy_areas, "severe_incident_count": len(incidents),
+            severe_incident_count = sum(
+                1 for item in incidents if item.get("severity_class") == "high")
+            moderate_incident_count = sum(
+                1 for item in incidents if item.get("severity_class") == "moderate")
+        incidents.sort(key=lambda item: (
+            0 if item.get("severity_class") == "high" else 1,
+            str(item.get("area") or item.get("anchor_name") or "")))
+        data = {"heavy_areas": heavy_areas, "area_count": len(heavy_areas),
+                "incident_count": incident_count,
+                "severe_incident_count": severe_incident_count,
+                "moderate_incident_count": moderate_incident_count,
                 "incidents": incidents,
                 "features_age_min": None,
                 "incidents_scope": "citywide",
@@ -906,10 +927,11 @@ class RouteService:
                             "Some area or incident data is unavailable, so I can't make a complete "
                             "avoidance summary.", data=data)
             return _out("empty",
-                        "No area is reporting heavy congestion and no severe incident is open "
-                        "right now, so there is no area I would single out to avoid.", data=data)
-        headline = ("%d area(s) are currently heavy and %d severe congestion event(s) are open; "
-                    "consider avoiding those." % (len(heavy_areas), len(incidents)))
+                        "No area is reporting heavy congestion and no high- or moderate-severity "
+                        "incident is currently reported.", data=data)
+        headline = ("%d area(s) are currently heavy; %d high-severity and %d moderate-severity "
+                    "incident(s) are reported." % (
+                        len(heavy_areas), severe_incident_count, moderate_incident_count))
         availability = ("stale" if features_stale or incidents_stale else
                         "live" if (heavy_areas or incidents) else "empty")
         return _out(availability, headline, details, data)
